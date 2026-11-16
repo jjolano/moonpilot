@@ -534,8 +534,8 @@ def _brake_gain_route(job):
   change = np.full(len(c["t"]), np.inf)  # the target's change over the surrounding second
   change[half:-half] = np.abs(c["a_target"][2 * half:] - c["a_target"][:-2 * half])
   felt, asked = moving_mean(c["a_ego"], half), moving_mean(c["a_target"], half)
-  return route, {"lag": lag, "dt": dt, "t": c["t"][:-k] * 1e-9, "cmd": c["a_target"][:-k], "asked": asked[:-k], "a": c["a_ego"][k:], "felt": felt[k:], "v": c["v_ego"][:-k],
-                 "ok": ok[:-k] & ok[k:], "steady": change[:-k] < 0.3, "ec": param_index(drive_config(route, root)[1], ENGINE_COAST.key)}
+  return route, {"lag": lag, "dt": dt, "t": c["t"][:-k] * 1e-9, "cmd": c["a_target"][:-k], "asked": asked[:-k], "a": c["a_ego"][k:], "felt": felt[k:],
+                 "v": c["v_ego"][:-k], "ok": ok[:-k] & ok[k:], "steady": change[:-k] < 0.3, "ec": param_index(drive_config(route, root)[1], ENGINE_COAST.key)}
 
 
 def _brake_gain(args):

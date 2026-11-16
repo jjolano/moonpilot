@@ -660,6 +660,30 @@ class TestDriverLadder(unittest.TestCase):
     self.assertAlmostEqual(cruise_accel(3.0, 8.0, False, 0.0, CP, -0.3, True), launch_rung)
     self.assertAlmostEqual(_fast_rung(6.0), float(np.interp(6.0, MOONPILOT_FAST_ACCEL_BP, MOONPILOT_FAST_ACCEL_V)))
 
+  def test_initial_pull_is_full_strength_without_raising_the_rolling_peak_or_lead_ask(self):
+    CP = car_params()
+    def cruise(v):
+      return cruise_accel(v, v + 10.0, False, 0.0, CP, -0.3, True)
+
+    for v in (0.0, 0.25, 0.5):
+      self.assertAlmostEqual(cruise(v), 0.83)
+
+    def guarded():
+      return [policy(0.0, leads, 10.0, 1.45, False, model, 0.0, CP, -0.3, True)[0] for leads, model in (
+        ([(Source.lead0, 5.0, 0.0, 0.0)], None),  # a stopped lead still holds the car
+        ([(Source.lead0, 6.2, 0.7, 0.0)], None),  # a departing lead still decides its own gentle ask
+        ([], -0.8),  # model braking is never lifted by the cruise request
+      )]
+
+    speeds = (1.0, 2.0, 3.0, 6.0, 20.0)
+    with mock.patch("moonpilot.longitudinal.MOONPILOT_FAST_ACCEL_TRACK_BP", [0.0, 6.0]), \
+         mock.patch("moonpilot.longitudinal.MOONPILOT_FAST_ACCEL_TRACK_V", [0.786, 1.0]):
+      rolling, constrained = [cruise(v) for v in speeds], guarded()
+    np.testing.assert_allclose([cruise(v) for v in speeds], rolling, atol=1e-12, rtol=0.0)
+    np.testing.assert_allclose(guarded(), constrained, atol=1e-12, rtol=0.0)
+    pull = [cruise(v) for v in np.linspace(0.0, 1.0, 21)]
+    self.assertEqual(pull, sorted(pull))  # blending the correction back in never drops the request as the car moves
+
   def test_force_decel_is_not_softened(self):
     CP = car_params()
     self.assertEqual(cruise_accel(1.0, 0.0, False, 0.0, CP, -0.3, True), -1.0)

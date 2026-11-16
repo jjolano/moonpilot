@@ -9,7 +9,9 @@ from openpilot.common.realtime import DT_CTRL, DT_MDL
 from moonpilot.lab.plant import PLANT_MIN_FRAMES, _PlantGain, _plant_table
 from moonpilot.lab.probes import _scorecard_checks
 from moonpilot.lab.driver import _pumps
-from moonpilot.lab.planner import HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, _LaggedPlant, _curve_episodes, _launch_episodes, _rest_gaps, _shape_line, _split_routes, control_rate_dt
+from moonpilot.lab.planner import (
+  HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, _LaggedPlant, _curve_episodes, _launch_episodes, _rest_gaps, _shape_line, _split_routes, control_rate_dt,
+)
 from moonpilot.longitudinal import LongitudinalPlanSource
 
 

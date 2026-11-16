@@ -183,8 +183,10 @@ MOONPILOT_LADDER_V_BP = [0.0, 2.5, 7.5, 12.5, 20.0]  # m/s
 MOONPILOT_SLOW_ACCEL_V = [0.77, 0.77, 0.67, 0.42, 0.31]  # m/s^2
 MOONPILOT_FAST_ACCEL_BP = [0.5, 1.5, 2.5, 3.5, 4.5, 7.0, 9.0, 11.0, 13.5, 17.5]  # m/s
 MOONPILOT_FAST_ACCEL_V = [0.83, 1.70, 1.96, 1.97, 1.81, 1.60, 1.47, 1.27, 1.13, 0.87]  # m/s^2
-MOONPILOT_FAST_ACCEL_TRACK_BP = [0.0, 6.0]  # m/s
-MOONPILOT_FAST_ACCEL_TRACK_V = [0.786, 1.0]  # dimensionless; 1.0 above the last breakpoint
+# Keep the full 0.83 launch rung through 0.5 m/s, then rejoin the old 0.786-to-1.0 tracking fit at 1 m/s.
+# That fit was measured at >=2 m/s: preserve its launch-peak correction there, not a reduction of the initial pull.
+MOONPILOT_FAST_ACCEL_TRACK_BP = [0.5, 1.0, 6.0]  # m/s
+MOONPILOT_FAST_ACCEL_TRACK_V = [1.0, 0.786 + (1.0 - 0.786) / 6.0, 1.0]  # dimensionless; original fit from 1 m/s
 # Coast and brake rungs are measured; details are in docs/longitudinal.md.
 MOONPILOT_COASTING_BP = [3.5, 7.5, 15.0]  # m/s
 MOONPILOT_COASTING_V = [-0.10, -0.30, -0.33]  # m/s^2
@@ -432,11 +434,13 @@ def lead_accel(v_ego, gap, v_lead, a_lead, t_follow, sustain=None, a_slow=0.0) -
   near, far = lead_band(v_lead, t_follow, a_slow)
   closing = v_ego - v_pred
   # An opening slower than the lead-speed noise at rest is not the lead leaving: radar jitter there reads 0.0/0.2.
-  a = _arrive(far - gap, max(-closing - MOONPILOT_LEAVE_DEADBAND, 0.0), MOONPILOT_LEAVE_MIN_T, MOONPILOT_TRACK_ACCEL * max(a_slow, 0.0), onset=MOONPILOT_LEAVE_T)
+  a = _arrive(far - gap, max(-closing - MOONPILOT_LEAVE_DEADBAND, 0.0), MOONPILOT_LEAVE_MIN_T, MOONPILOT_TRACK_ACCEL * max(a_slow, 0.0),
+              onset=MOONPILOT_LEAVE_T)
   reach = max(gap - MOONPILOT_CRASH_DISTANCE - MOONPILOT_REACH_LAG_T * max(closing, 0.0), 0.05)
   share = float(np.interp(gap / max(v_ego, 1.0), MOONPILOT_TRACK_BRAKE_BP, MOONPILOT_TRACK_BRAKE_V))
   a_track = share * min(max(-a_slow, 0.0), v_pred / MOONPILOT_TRACK_BRAKE_T)
-  a -= _arrive(gap - near, closing, MOONPILOT_ARRIVE_MIN_T_REST + (MOONPILOT_ARRIVE_MIN_T - MOONPILOT_ARRIVE_MIN_T_REST) * moving, a_track, reach, onset=MOONPILOT_ARRIVE_T)
+  a -= _arrive(gap - near, closing, MOONPILOT_ARRIVE_MIN_T_REST + (MOONPILOT_ARRIVE_MIN_T - MOONPILOT_ARRIVE_MIN_T_REST) * moving,
+               a_track, reach, onset=MOONPILOT_ARRIVE_T)
   a += recover_share(v_ego, closing) * min(gap - near, 0.0) / (MOONPILOT_RECOVER_T * MOONPILOT_RESPONSE_T)
   catch_up = min(max(gap - far - MOONPILOT_CATCH_UP_SLACK, 0.0) / MOONPILOT_RECOVER_T, MOONPILOT_CATCH_UP_CLOSING)
   a += max(catch_up - max(closing, 0.0), 0.0) / MOONPILOT_RESPONSE_T
