@@ -4,6 +4,7 @@ import numpy as np
 
 from moonpilot.lab import burst_starts
 from moonpilot.lab.bursts import _transition
+from moonpilot.lab.ramp import _launch_stages
 
 N, LEAD_IN, K = 100, 40, 300  # a burst second, the delay lead-in and the burst start, in 100 Hz frames
 
@@ -44,6 +45,27 @@ class TestControlTransition(unittest.TestCase):
 
   def test_active_throughout_is_no_transition(self):
     self.assertEqual(_transition(_chain(gas_until=10), K, LEAD_IN, N), 0)
+
+
+class TestLaunchStages(unittest.TestCase):
+  """`launch-stages` times each stage from its own last non-positive frame before the car moves, and refuses a launch
+  whose plan was already asking when the hold began: its onset is not in the window."""
+
+  @staticmethod
+  def _hold(plan_at=2.0, n=600):
+    t = np.arange(n) * 0.01
+    return {"t": t * 1e9, "long_active": np.ones(n), "gas": np.zeros(n), "brake": np.zeros(n),
+            "a_target": np.where(t >= plan_at, 0.66, 0.0), "accel": np.where(t >= 2.05, 0.66, -2.0),
+            "output": np.where(t >= 2.6, 0.5, -2.0), "v_ego": np.where(t >= 3.6, 0.5, 0.0)}
+
+  def test_each_stage_is_timed_from_its_own_edge(self):
+    rows, censored = _launch_stages(self._hold())
+    self.assertEqual((len(rows), censored), (1, 0))
+    np.testing.assert_allclose(rows[0], [2.0, 0.05, 0.55, 1.0, 1.6, -2.0], atol=0.011)
+
+  def test_a_plan_already_asking_when_the_hold_begins_is_censored(self):
+    rows, censored = _launch_stages(self._hold(plan_at=0.0))
+    self.assertEqual((len(rows), censored), (0, 1))
 
 
 if __name__ == "__main__":

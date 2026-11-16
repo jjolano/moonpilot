@@ -9,7 +9,8 @@ from openpilot.common.realtime import DT_CTRL, DT_MDL
 from moonpilot.lab.plant import PLANT_MIN_FRAMES, _PlantGain, _plant_table
 from moonpilot.lab.probes import _scorecard_checks
 from moonpilot.lab.driver import _pumps
-from moonpilot.lab.planner import HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, _LaggedPlant, _launch_episodes, _rest_gaps, _shape_line, _split_routes, control_rate_dt
+from moonpilot.lab.planner import HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, _LaggedPlant, _curve_episodes, _launch_episodes, _rest_gaps, _shape_line, _split_routes, control_rate_dt
+from moonpilot.longitudinal import LongitudinalPlanSource
 
 
 class TestControlRateGuard(unittest.TestCase):
@@ -202,6 +203,23 @@ class TestScorecardSplit(unittest.TestCase):
                                       "stops": np.asarray([True] * 10 + [False])}}}
     detail = next(d for n, _, d in _scorecard_checks(results, []) if n == "train stop pumps")
     self.assertTrue(f"{float(_pumps(stop['cmd'])):.2f} per stop ({_pumps(stop['cmd']) * 10}/10)" in detail)
+
+
+class TestCurveEpisodes(unittest.TestCase):
+  """An episode is the path pre-brake being the policy's own ask for 0.3 s: not a deeper ask from another candidate, not
+  another slot's win, not a shorter flicker, and not while the driver has the pedals."""
+
+  def test_only_a_sustained_path_bound_cruise_ask_is_an_episode(self):
+    n = 60
+    cruise, lead0 = int(LongitudinalPlanSource.cruise), int(LongitudinalPlanSource.lead0)
+    active, source = np.ones(n, dtype=bool), np.full(n, cruise)
+    path = np.full(n, 2.0)
+    path[5:15] = path[20:24] = path[30:40] = path[45:55] = -1.2  # 0.5 s, 0.2 s, 0.5 s, 0.5 s
+    accel = path.copy()
+    accel[30:40] = -1.6    # another candidate asks deeper than the path term
+    source[45:50] = lead0  # a lead wins the first half of the last run
+    active[50:55] = False  # and the driver has the rest
+    self.assertEqual(_curve_episodes(active, source, accel, path), [slice(5, 15)])
 
 
 if __name__ == "__main__":

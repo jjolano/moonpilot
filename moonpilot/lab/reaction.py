@@ -50,6 +50,7 @@ ARMS: dict[str, tuple[tuple, bool, bool]] = {
   "model lift": (((longitudinal, "MOONPILOT_MODEL_BRAKE_THRESHOLD", -0.15), (longitudinal, "MOONPILOT_MODEL_BRAKE_RELEASE", -0.05)), False, True),
   # every latency the lead law holds on purpose, shortened at once
   "quicker": (((longitudinal, "MOONPILOT_PREDICT_T", 1.5), (longitudinal, "MOONPILOT_FOLLOW_BAND_T", 0.15), (longitudinal, "MOONPILOT_ARRIVE_T", 15.0),
+               (longitudinal, "MOONPILOT_LEAVE_T", 15.0),
                (longitudinal, "MOONPILOT_ARRIVE_RAMP_T", 5.0), (longitudinal, "MOONPILOT_LEAVE_DEADBAND", 0.1),
                (lead_module, "MOONPILOT_LEAD_ACCEL_SLOW_RC", 0.5)), False, False),
   "engine coast": ((), True, False),

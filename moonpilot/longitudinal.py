@@ -128,12 +128,15 @@ MOONPILOT_T_FOLLOW_SLEW_UP = 2.0
 MOONPILOT_APPROACH_DECEL = 1.0  # m/s^2; follow decel used for the cruise runway cap
 MOONPILOT_FOLLOW_BAND_T = 0.3  # s of predicted lead speed past t_follow; inside, the plan holds speed
 MOONPILOT_PREDICT_T = 1.0  # s of the lead's slow accel credited to its speed
-MOONPILOT_ARRIVE_T = 9.0  # s; an edge this far away at the current closing starts being arrived at...
+# 12 s, not the 9 s both edges shared: on route 000004b9 an 8 m/s closure on a 10.7 m/s lead was held at speed until
+# 87 m and pressed for at 66 m; the same recorded states at 12 s ask from 111 m and press at 92 m.
+MOONPILOT_ARRIVE_T = 12.0  # s; a near edge this far away at the current closing starts being arrived at...
 MOONPILOT_ARRIVE_RAMP_T = 3.0  # s; ...wholly by this much sooner
 MOONPILOT_ARRIVE_MIN_T = 1.5  # s; the near edge's arrival never takes less than this much closing time
 # At rest the minimum arrival time blends down to `MOONPILOT_ARRIVE_MIN_T_REST`; moving leads keep the standard minimum.
 MOONPILOT_ARRIVE_MIN_T_REST = 0.75  # s
 MOONPILOT_LEAVE_MIN_T = 2.0  # s; nor the far edge's, a lead pulling away
+MOONPILOT_LEAVE_T = 9.0  # s; the far edge's own onset (the ramp is shared): a lead pulling away is matched from here
 # The braking match share is scheduled by time headway.
 MOONPILOT_TRACK_BRAKE_BP = [1.5, 3.0, 4.0]  # s of headway
 MOONPILOT_TRACK_BRAKE_V = [0.85, 0.4, 0.2]
@@ -372,14 +375,14 @@ def stopping_decel(v_ego, v_lead, a_lead, slack, sustain=None) -> float:
   return -(max(float(v_ego) - v_lead, 0.0) ** 2) / (2.0 * slack)
 
 
-def _arrive(room, closing, min_t, a_track, reach=math.inf) -> float:
+def _arrive(room, closing, min_t, a_track, reach=math.inf, *, onset) -> float:
   """The accel magnitude that takes `closing` to zero within `room` (a constant decel, spread over at least `min_t` of
   closing time but never past `reach`, the physical room left), plus the share `a_track` of the lead's own accel the ego
-  must also match — weighted in as the edge comes within `MOONPILOT_ARRIVE_T` of closing time, whole
+  must also match — weighted in as the edge comes within `onset` of closing time, whole
   `MOONPILOT_ARRIVE_RAMP_T` sooner. Zero while not closing."""
   if closing <= 0.0:
     return 0.0
-  w = min(max((MOONPILOT_ARRIVE_T - max(room, 0.0) / closing) / MOONPILOT_ARRIVE_RAMP_T, 0.0), 1.0)
+  w = min(max((onset - max(room, 0.0) / closing) / MOONPILOT_ARRIVE_RAMP_T, 0.0), 1.0)
   return w * (closing * closing / (2.0 * max(room, min(closing * min_t, reach))) + a_track)
 
 
@@ -409,9 +412,9 @@ def lead_accel(v_ego, gap, v_lead, a_lead, t_follow, sustain=None, a_slow=0.0) -
 
   When: once the near edge is `MOONPILOT_ARRIVE_T` away at the current closing, the constant decel that arrives there
   speed-matched, plus the headway-scheduled `MOONPILOT_TRACK_BRAKE_V` share of a slowing lead's slow accel — no more than would shed its predicted
-  speed in `MOONPILOT_TRACK_BRAKE_T`, so a lead about to stop is not braked for twice; once the far edge is that close at the
-  current opening, the constant accel that matches the lead before it, plus `MOONPILOT_TRACK_ACCEL` of an accelerating
-  lead's. Both are kinematic predictions rather than reactions, and continuous through zero closing.
+  speed in `MOONPILOT_TRACK_BRAKE_T`, so a lead about to stop is not braked for twice; once the far edge is
+  `MOONPILOT_LEAVE_T` away at the current opening, the constant accel that matches the lead before it, plus
+  `MOONPILOT_TRACK_ACCEL` of an accelerating lead's. Both are kinematic predictions rather than reactions, and continuous through zero closing.
 
   Outside the band the edge is recovered gently: inside the near edge over `MOONPILOT_RECOVER_T` and
   `MOONPILOT_RESPONSE_T`; beyond the far edge, closing at no more than `MOONPILOT_CATCH_UP_CLOSING`. The near-edge
@@ -429,11 +432,11 @@ def lead_accel(v_ego, gap, v_lead, a_lead, t_follow, sustain=None, a_slow=0.0) -
   near, far = lead_band(v_lead, t_follow, a_slow)
   closing = v_ego - v_pred
   # An opening slower than the lead-speed noise at rest is not the lead leaving: radar jitter there reads 0.0/0.2.
-  a = _arrive(far - gap, max(-closing - MOONPILOT_LEAVE_DEADBAND, 0.0), MOONPILOT_LEAVE_MIN_T, MOONPILOT_TRACK_ACCEL * max(a_slow, 0.0))
+  a = _arrive(far - gap, max(-closing - MOONPILOT_LEAVE_DEADBAND, 0.0), MOONPILOT_LEAVE_MIN_T, MOONPILOT_TRACK_ACCEL * max(a_slow, 0.0), onset=MOONPILOT_LEAVE_T)
   reach = max(gap - MOONPILOT_CRASH_DISTANCE - MOONPILOT_REACH_LAG_T * max(closing, 0.0), 0.05)
   share = float(np.interp(gap / max(v_ego, 1.0), MOONPILOT_TRACK_BRAKE_BP, MOONPILOT_TRACK_BRAKE_V))
   a_track = share * min(max(-a_slow, 0.0), v_pred / MOONPILOT_TRACK_BRAKE_T)
-  a -= _arrive(gap - near, closing, MOONPILOT_ARRIVE_MIN_T_REST + (MOONPILOT_ARRIVE_MIN_T - MOONPILOT_ARRIVE_MIN_T_REST) * moving, a_track, reach)
+  a -= _arrive(gap - near, closing, MOONPILOT_ARRIVE_MIN_T_REST + (MOONPILOT_ARRIVE_MIN_T - MOONPILOT_ARRIVE_MIN_T_REST) * moving, a_track, reach, onset=MOONPILOT_ARRIVE_T)
   a += recover_share(v_ego, closing) * min(gap - near, 0.0) / (MOONPILOT_RECOVER_T * MOONPILOT_RESPONSE_T)
   catch_up = min(max(gap - far - MOONPILOT_CATCH_UP_SLACK, 0.0) / MOONPILOT_RECOVER_T, MOONPILOT_CATCH_UP_CLOSING)
   a += max(catch_up - max(closing, 0.0), 0.0) / MOONPILOT_RESPONSE_T

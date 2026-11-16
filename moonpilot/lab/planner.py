@@ -30,7 +30,7 @@ from moonpilot.latency import MOONPILOT_LAG_BLOCKS_KEY, MOONPILOT_LAG_HISTORY_KE
 from moonpilot.radar_latency import MOONPILOT_RADAR_LATENCY_KEY, MOONPILOT_RADAR_LATENCY_SAMPLES_KEY
 from moonpilot.features import BRAKE_BAND, ENGINE_COAST
 from moonpilot.longcontrol import MoonpilotLongControl
-from moonpilot.longitudinal import MOONPILOT_STOP_REST, MoonpilotLongitudinalPlanner, lead_band
+from moonpilot.longitudinal import MOONPILOT_STOP_REST, LongitudinalPlanSource, MoonpilotLongitudinalPlanner, lead_band
 from moonpilot.tests.harness import fly, inputs, lead, planner as make_planner, plant_planner
 from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s, manual_authority, moving_mean, param_index, p95_abs_err, route_moving_mean, runs
 from moonpilot.lab.routes import STOP_SHAPE_ROUTE, add_calibration_arg, add_routes_arg
@@ -534,7 +534,7 @@ def _brake_gain_route(job):
   change = np.full(len(c["t"]), np.inf)  # the target's change over the surrounding second
   change[half:-half] = np.abs(c["a_target"][2 * half:] - c["a_target"][:-2 * half])
   felt, asked = moving_mean(c["a_ego"], half), moving_mean(c["a_target"], half)
-  return route, {"lag": lag, "dt": dt, "cmd": c["a_target"][:-k], "asked": asked[:-k], "a": c["a_ego"][k:], "felt": felt[k:], "v": c["v_ego"][:-k],
+  return route, {"lag": lag, "dt": dt, "t": c["t"][:-k] * 1e-9, "cmd": c["a_target"][:-k], "asked": asked[:-k], "a": c["a_ego"][k:], "felt": felt[k:], "v": c["v_ego"][:-k],
                  "ok": ok[:-k] & ok[k:], "steady": change[:-k] < 0.3, "ec": param_index(drive_config(route, root)[1], ENGINE_COAST.key)}
 
 
@@ -587,6 +587,85 @@ def _brake_gain(args):
       ratio, over = ep[m, 1] / ep[m, 0], ep[m, 1] - ep[m, 0]
       print(f"  target {lo:5.1f}..{hi:5.1f} (n {m.sum():3d}): ratio median {np.median(ratio):.2f} p75 {np.percentile(ratio, 75):.2f} "
             + f"p90 {np.percentile(ratio, 90):.2f}; aEgo past the target median {np.median(over):+.2f} p10 {np.percentile(over, 10):+.2f} m/s^2")
+
+
+def _curve_replay(route, root):
+  """One drive replayed through today's planner with each update's live `policy` call recorded: the raw ask and its
+  source, the path pre-brake's own term, the in-curve hold, and the deepest binding path sample (`d` ahead at `v_target`)
+  — the pattern of `bursts._burst_replay`, restored in `finally`."""
+  import moonpilot.longitudinal as longitudinal
+  from moonpilot.curve import MOONPILOT_CURVE_MIN_SLACK, MOONPILOT_CURVE_MIN_T
+  policy0, update0 = longitudinal.policy, longitudinal.MoonpilotLongitudinalPlanner.update
+  calls, frames = [], []
+
+  def policy(v_ego, leads, *a, **k):
+    accel, source = policy0(v_ego, leads, *a, **k)
+    if not calls:  # the live call; the plan rollout's follow
+      curve, x_ego, v_hold = k.get("curve"), k.get("x_ego", 0.0), k.get("v_hold", math.inf)
+      d = v_target = math.nan
+      if curve is not None:
+        ahead = curve.x - x_ego
+        binding = (ahead > 0.0) & (curve.v < v_ego)
+        if binding.any():
+          slack = np.maximum(ahead[binding], max(MOONPILOT_CURVE_MIN_SLACK, v_ego * MOONPILOT_CURVE_MIN_T))
+          i = int(np.argmin((curve.v[binding] ** 2 - v_ego**2) / (2.0 * slack)))
+          d, v_target = float(ahead[binding][i]), float(curve.v[binding][i])
+      calls.append((float(accel), int(source), float(longitudinal.curve_accel(v_ego, x_ego, curve)),
+                    float(longitudinal.lat_accel_hold(v_ego, v_hold)), d, v_target))
+    return accel, source
+
+  def update(self, sm):
+    calls.clear()
+    update0(self, sm)
+    frames.append(calls[0] if calls else (math.nan,) * 6)
+
+  longitudinal.policy, longitudinal.MoonpilotLongitudinalPlanner.update = policy, update  # ty: ignore[invalid-assignment]
+  try:
+    result = replay_route(route, root, details=True)
+  finally:
+    longitudinal.policy, longitudinal.MoonpilotLongitudinalPlanner.update = policy0, update0
+  return (None, None) if result is None else (result, np.asarray(frames, dtype=float).reshape(-1, 6))
+
+
+CURVE_EPISODE_A, CURVE_EPISODE_S = -1.0, 0.3  # m/s^2 of path pre-brake held this long is an episode
+
+
+def _curve_episodes(active, source, accel, path):
+  """Runs where the path pre-brake is the policy's own ask: openpilot has the pedals, the cruise slot won, the raw ask
+  equals the path term, and that term is at or under `CURVE_EPISODE_A`, for `CURVE_EPISODE_S` or longer."""
+  binding = active & (source == int(LongitudinalPlanSource.cruise)) & (np.abs(accel - path) < 1e-6) & (path <= CURVE_EPISODE_A)
+  return [r for r in runs(binding) if (r.stop - r.start) * DT_MDL >= CURVE_EPISODE_S - 1e-9]
+
+
+def _curve_episode_report(args):
+  """`curve-episodes`: every episode where a deep path pre-brake was the policy's whole ask — its onset, the binding
+  sample, the requested lateral accel, and the car's response against it (`_brake_gain`'s lag-aligned gain). What the
+  request was is command-path evidence; how the car answered it is its own recorded aEgo."""
+  for route in expand(args.routes, args.root):
+    result, f = _curve_replay(route, args.root)
+    if result is None:
+      continue
+    d = result.details
+    accel, source, path, hold, dist, v_target = f.T
+    lat = np.abs(d["curvature"]) * np.maximum(d["v_ego"], 0.0) ** 2
+    _, gain = _brake_gain_route((route, args.root))
+    episodes = _curve_episodes(d["long_active"], source, accel, path)
+    print(f"{route}: commit {result.commit}, p95 logged {result.err:.4f}; {len(episodes)} path pre-brake episodes")
+    for r in episodes:
+      i = r.start + int(np.argmin(path[r]))
+      t0, t1 = d["t"][r.start], d["t"][r.stop - 1]
+      print(f"  {t0:.2f} s (mono), {t0 - d['t'][0]:.1f} s in: {(r.stop - r.start) * DT_MDL:.2f} s at {d['v_ego'][r.start]:.1f} m/s; "
+            + f"onset {path[r.start]:+.2f} with the sample {dist[r.start] / max(d['v_ego'][r.start], 0.1):.1f} s ahead; "
+            + f"deepest {path[i]:+.2f} ({v_target[i]:.1f} m/s {dist[i]:.1f} m ahead, hold {hold[i]:.2f}); "
+            + f"lat peak {lat[r.start:min(r.start + round(6.0 / DT_MDL), len(lat))].max():.2f} m/s^2")
+      inside = np.zeros(0, dtype=bool) if gain is None else gain["ok"] & (gain["t"] >= t0) & (gain["t"] <= t1)
+      if not inside.any():
+        print(f"    response n/a (no qualifying control frames); asked {path[r].min():+.2f}")
+        continue
+      after = gain["ok"] & (gain["t"] >= t0) & (gain["t"] <= t1 + 0.5)
+      asked = gain["asked"][inside].min()
+      felt = gain["felt"][after].min() if after.any() else np.nan
+      print(f"    asked {asked:+.2f} felt {felt:+.2f} ({felt / asked:.2f}x, lag {gain['lag']:.2f} s)")
 
 
 def _approach_windows(mask, times, gaps, minimum_duration):
@@ -1921,6 +2000,7 @@ def register(sub):
     ("crawl-stop", _crawl_stop),
     ("rolling-exits", _rolling_exits),
     ("longcontrol", _longcontrol),
+    ("curve-episodes", _curve_episode_report),
   )
   for name, fn in commands:
     parser = sub.add_parser(name, help=fn.__name__)

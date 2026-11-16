@@ -11,9 +11,10 @@ from openpilot.common.realtime import DT_CTRL, DT_MDL
 from moonpilot.lab import burst_starts, expand, runs
 from moonpilot.lab.bursts import extract_chain
 from moonpilot.lab.planner import _launch_frames, extract, replay
-from moonpilot.lab.routes import ROUTE_SETS
+from moonpilot.lab.routes import ROUTE_SETS, add_routes_arg
 
 LAUNCH_RAMP_GAP = 25.0  # m; a lead nearer than this when the ego moves is the one launched behind (MOONPILOT_JERK_RAMP_GAP)
+LAUNCH_PLAN_ON = 0.05  # m/s^2; a target past this is the plan asking to go
 
 
 def _rest_launches(t, v, ok, group, dt, n):
@@ -32,6 +33,58 @@ def _steepest_rise(a, dt, stop_s, start_s=0.5, span_s=0.5):
   """The steepest rise of `a` over `span_s`, from `start_s` (past a standstill release's lurch) to `stop_s`."""
   k, w = round(span_s / dt), a[round(start_s / dt):round(stop_s / dt)]
   return float(np.max(w[k:] - w[:-k])) / span_s
+
+
+def _launch_stages(c):
+  """Each engaged standstill launch on the 100 Hz chain, by stage, walked back from its first moving frame
+  (`_rest_launches`: v >= 0.1 after a hold of a second or more, openpilot's longitudinal active and the driver off
+  both pedals): the frame after the last one in the hold where the plan's aTarget was at or under `LAUNCH_PLAN_ON`,
+  where the fork controller's accel was at or under zero, and where the car controller's output
+  (`carOutput.actuatorsOutput.accel`: what it computed for the PCM; CAN frames are not decoded) was at or under zero.
+  Rows of (plan edge mono s, plan->command, command->output, output->moving, plan->moving s, the hold's deepest
+  command), and how many launches were censored: a hold that never shows one of the edges (the plan already asking
+  when the hold begins), or shows them out of order."""
+  t, v = c["t"] * 1e-9, c["v_ego"]
+  ok = (c["long_active"] > 0) & (c["gas"] == 0) & (c["brake"] == 0)
+  rows, censored = [], 0
+  for j in _rest_launches(t, v, ok, np.zeros(len(t)), DT_CTRL, round(1.0 / DT_CTRL)):
+    s = j
+    while s > 0 and ok[s - 1] and v[s - 1] < 0.1:
+      s -= 1
+    edges = []
+    for x, threshold in ((c["a_target"], LAUNCH_PLAN_ON), (c["accel"], 0.0), (c["output"], 0.0)):
+      low = np.flatnonzero(x[s:j] <= threshold)
+      edges.append(s + low[-1] + 1 if len(low) else None)
+    k_plan, k_cmd, k_out = edges
+    if k_plan is None or k_cmd is None or k_out is None or not k_plan <= k_cmd <= k_out < j:
+      censored += 1
+      continue
+    rows.append((t[k_plan], t[k_cmd] - t[k_plan], t[k_out] - t[k_cmd], t[j] - t[k_out], t[j] - t[k_plan], c["accel"][s:k_plan].min()))
+  return np.asarray(rows, dtype=float).reshape(-1, 6), censored
+
+
+def _launch_stage_report(args):
+  """`launch-stages`: every engaged standstill launch by stage — the plan's ask, the fork controller's command, the car
+  controller's output, and the car moving — then the corpus's percentiles. Command-path evidence: the output is what
+  the car controller computed, and how the PCM and the car answer it is a drive's answer."""
+  rows, censored = [], 0
+  for route in expand(args.routes, args.root):
+    try:
+      stages, skipped = _launch_stages(extract_chain(route, args.root))
+    except (ValueError, FileNotFoundError) as error:
+      print(f"  {route}: skipped ({error})")
+      continue
+    censored += skipped
+    for r in stages:
+      print(f"  {route} plan edge {r[0]:.2f} s (mono): plan->command {r[1]:.2f}, command->output {r[2]:.2f}, "
+            + f"output->moving {r[3]:.2f}, plan->moving {r[4]:.2f} s; hold {r[5]:+.2f} m/s^2")
+    rows.append(stages)
+  x = np.concatenate(rows) if rows else np.zeros((0, 6))
+  print(f"{len(x)} engaged standstill launches, {censored} censored")
+  for name, k in (("plan->command", 1), ("command->output", 2), ("output->moving", 3), ("plan->moving", 4)):
+    if len(x):
+      p10, p50, p90 = np.percentile(x[:, k], [10, 50, 90])
+      print(f"  {name:15s} p10 {p10:.2f}  p50 {p50:.2f}  p90 {p90:.2f} s")
 
 
 def _replay(job):
@@ -123,3 +176,6 @@ def register(sub):
   parser.add_argument("--routes", nargs="*", default=[], help=f"manual route names or sets: {', '.join(ROUTE_SETS)}; default every drive with rlogs")
   parser.add_argument("--engaged", nargs="+", default=["longitudinal-engaged"], help=f"engaged route names or sets: {', '.join(ROUTE_SETS)}")
   parser.set_defaults(fn=_accel_ramp)
+  parser = sub.add_parser("launch-stages", help="an engaged standstill launch by stage: plan, fork controller, the car controller's output, moving")
+  add_routes_arg(parser, ["longitudinal-engaged"])
+  parser.set_defaults(fn=_launch_stage_report)

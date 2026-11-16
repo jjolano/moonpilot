@@ -55,6 +55,7 @@ from moonpilot.longitudinal import (
   MOONPILOT_LADDER_V_BP,
   MOONPILOT_LEAD_PREVIEW_T,
   MOONPILOT_LEAVE_DEADBAND,
+  MOONPILOT_LEAVE_T,
   MOONPILOT_MIN_SLACK,
   MOONPILOT_MODEL_BRAKE_RELEASE,
   MOONPILOT_MODEL_BRAKE_THRESHOLD,
@@ -449,7 +450,7 @@ class TestLeadLaw(unittest.TestCase):
       far = _lead_band(16.0)[1]
       self._assert_continuous(lambda g: lead_accel(12.0, g, 16.0, 0.0, self.T_FOLLOW), far - 3.0, far + 3.0, "far edge")
     with self.subTest(edge="onset"):
-      # closing 4 m/s: the ramp is whole at 24 m of room from the near edge and silent past 36
+      # closing 4 m/s: the ramp is whole at 36 m of room from the near edge and silent past 48
       near = _lead_band(12.0)[0]
       self._assert_continuous(
         lambda g: lead_accel(16.0, g, 12.0, 0.0, self.T_FOLLOW),
@@ -506,6 +507,25 @@ class TestLeadLaw(unittest.TestCase):
           a_track = share * min(max(-a_slow, 0.0), v_pred / MOONPILOT_TRACK_BRAKE_T)
           expected = -(closing**2 / (2.0 * room) + a_track)
           self.assertAlmostEqual(lead_accel(v_ego, near + room, v_lead, 0.0, self.T_FOLLOW, a_slow=a_slow), expected, delta=1e-9)
+
+  def test_a_closing_lead_is_arrived_at_from_further_out_than_a_leaving_one_is_matched(self):
+    """The near edge's onset is its own: a near edge 10.5 s of closing away is already being arrived at, where the far
+    edge's `MOONPILOT_LEAVE_T` would still wait (route 000004b9 held 18.6 m/s onto a 10.7 m/s lead until 87 m on it),
+    and a lead pulling away reads only its own."""
+    v_ego, v_lead = 16.0, 12.0
+    gap = _lead_band(v_lead)[0] + 10.5 * (v_ego - v_lead)
+    self.assertLess(lead_accel(v_ego, gap, v_lead, 0.0, self.T_FOLLOW), -0.05)
+    with mock.patch("moonpilot.longitudinal.MOONPILOT_ARRIVE_T", MOONPILOT_LEAVE_T):
+      self.assertEqual(lead_accel(v_ego, gap, v_lead, 0.0, self.T_FOLLOW), 0.0)
+
+    # a lead opening 1.0 m/s past the deadband with its far edge 10 s away: only the far edge's onset decides
+    v_ego, v_lead = 14.8, 16.0
+    gap = _lead_band(v_lead)[1] - 10.0
+    leaving = lead_accel(v_ego, gap, v_lead, 0.0, self.T_FOLLOW)
+    with mock.patch("moonpilot.longitudinal.MOONPILOT_ARRIVE_T", 30.0):
+      self.assertEqual(lead_accel(v_ego, gap, v_lead, 0.0, self.T_FOLLOW), leaving)
+    with mock.patch("moonpilot.longitudinal.MOONPILOT_LEAVE_T", 30.0):
+      self.assertGreater(lead_accel(v_ego, gap, v_lead, 0.0, self.T_FOLLOW), leaving)
 
   def test_a_slowing_lead_is_matched_less_from_far_back_and_unchanged_close_in(self):
     """The braking match falls with headway, so a stop from a follow is not braked like the lead from far back
