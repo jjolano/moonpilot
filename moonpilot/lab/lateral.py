@@ -3,6 +3,7 @@
   python -m moonpilot.lab torque   # MoonpilotSteerHysteresis: torque reversals per second (AGENTS.md, The lateral controller)
   python -m moonpilot.lab smooth   # MoonpilotPathSmooth: request lag behind the model's action (docs/curvature.md)
   python -m moonpilot.lab stick    # MoonpilotSteerFrictionRamp: command change, and the lurch's torque peak (AGENTS.md)
+  python -m moonpilot.lab low-friction   # MoonpilotSteerLowSpeedFriction: stick reversals, command change, reversals (AGENTS.md)
 
 `extract` is the shared lateral extract; other lab modules may read it.
 """
@@ -20,8 +21,8 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.curvature import MOONPILOT_PREVIEW_MIN_SPEED, PathSmooth, curvature_reference
-from moonpilot.features import PATH_SMOOTH, STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s, param_index, predates, reversals_per_s
+from moonpilot.features import PATH_SMOOTH, STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION
+from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s, param_index, predates, reversals_per_s, runs
 from moonpilot.latcontrol import MOONPILOT_FRICTION_RISE, MoonpilotLatControlTorque
 from moonpilot.lab.routes import LURCH_EVENT, add_routes_arg
 
@@ -96,6 +97,7 @@ class TorqueConfig(NamedTuple):
   damping_t: float = 0.0
   delay_offset: float = 0.0  # s added to the logged lateralDelay
   friction_rise: float = 0.0  # MoonpilotSteerFrictionRamp: m/s^2 per second, 0 = no ramp
+  low_speed_friction: bool = False  # MoonpilotSteerLowSpeedFriction
 
 
 def as_driven(route: str, root: str = DEFAULT_ROOT) -> TorqueConfig:
@@ -108,6 +110,7 @@ def as_driven(route: str, root: str = DEFAULT_ROOT) -> TorqueConfig:
     damping_t=STEER_DAMPING.at(param_index(params, STEER_DAMPING.key)),
     delay_offset=tau if predates(commit, SMOOTH_IN_DELAY_UNTIL) else 0.0,
     friction_rise=MOONPILOT_FRICTION_RISE if param_index(params, STEER_FRICTION_RAMP.key) else 0.0,
+    low_speed_friction=bool(param_index(params, STEER_LOW_SPEED_FRICTION.key)),
   )
 
 
@@ -115,7 +118,8 @@ def replay_torque(d: dict[str, np.ndarray], cfg: TorqueConfig, lac_out: list | N
   """The fork torque controller's output per frame (carControl's sign), driven the way controlsd drives it.
   Pass `lac_out` to collect each frame's torque log."""
   CP = messaging.log_from_bytes(d["cp"].tobytes(), car.CarParams)
-  lac = MoonpilotLatControlTorque(CP, interfaces[CP.carFingerprint](CP), DT_CTRL, cfg.hysteresis, cfg.damping_t, cfg.friction_rise)
+  lac = MoonpilotLatControlTorque(CP, interfaces[CP.carFingerprint](CP), DT_CTRL, cfg.hysteresis, cfg.damping_t, cfg.friction_rise,
+                                  cfg.low_speed_friction)
   VM = VehicleModel(CP)
   out = np.zeros(len(d["t"]))
   for k in range(len(out)):
@@ -237,6 +241,68 @@ def _stick(args):
       print(f"  {name:9s} {tq.max():+.3f} / {tq.min():+.3f} / {tq.max() - tq.min():.3f}")
 
 
+def _stick_reversals(d: dict[str, np.ndarray], lo: float, hi: float, look: int = 15, lag: int = 5) -> list[float]:
+  """Hands-off steering at lo-hi m/s: each time the wheel stops for 0.2-3 s and then moves the other way, the command's
+  change toward the new direction, from `lag` frames before the last moving frame to `lag` before the first. Moving is
+  3 deg/s of the smoothed angle's rate, stopped under 1 deg/s."""
+  ok = d["lat_active"] & ~d["pressed"] & (d["v_ego"] >= lo) & (d["v_ego"] < hi)
+  rate = np.gradient(np.convolve(d["angle"], np.ones(5) / 5, mode="same"), d["t"])
+  out = []
+  for sl in runs((np.abs(rate) < 1.0) & ok):
+    i, j = sl.start, sl.stop
+    if not 0.2 <= (j - i) * DT_CTRL <= 3.0 or i < look + lag or j + look >= len(rate) or not ok[i - look:j + look].all():
+      continue
+    before, after = np.flatnonzero(np.abs(rate[i - look:i]) >= 3.0), np.flatnonzero(np.abs(rate[j:j + look]) >= 3.0)
+    if len(before) and len(after):
+      a, b = i - look + before[-1], j + after[0]
+      if np.sign(rate[a]) != np.sign(rate[b]):
+        out.append(float((d["torque"][b - lag] - d["torque"][a - lag]) * np.sign(rate[b])))
+  return out
+
+
+def _low_friction_route(job):
+  route, root = job
+  try:
+    d, cfg = extract(route, root), as_driven(route, root)
+  except (FileNotFoundError, ValueError) as e:
+    return route, None, str(e)
+  if not d["lat_active"].any():
+    return route, None, "no steering"
+  arms = {on: replay_torque(d, cfg._replace(low_speed_friction=on)) for on in (False, True)}
+  return route, {"d": {k: d[k] for k in ("lat_active", "pressed", "v_ego")}, "arms": arms,
+                 "fidelity": fidelity(d, arms[cfg.low_speed_friction]),
+                 "reversals": {band: _stick_reversals(d, *band) for band in ((3.0, 8.0), (8.0, 17.0))}}, None
+
+
+def _low_friction(args):
+  """MoonpilotSteerLowSpeedFriction: the command swing that turns a stuck wheel back on the recorded drives, then each
+  drive replayed with the toggle off and on. Command-path evidence only: the replay holds the recorded wheel, so whether
+  the weave falls, or the wheel gets busier, is a drive's answer."""
+  from concurrent.futures import ProcessPoolExecutor
+  with ProcessPoolExecutor(3) as pool:
+    results = list(pool.map(_low_friction_route, [(r, args.root) for r in expand(args.routes, args.root)]))
+  done = [(route, r) for route, r, _ in results if r is not None]
+  for route, _, err in results:
+    if err is not None:
+      print(f"{route}: skipped, {err}")
+  print(f"{len(done)} drives, replay vs logged p99 |err| median {np.median([r['fidelity'] for _, r in done]):.4f}")
+  for band in ((3.0, 8.0), (8.0, 17.0)):
+    swing = np.concatenate([r["reversals"][band] for _, r in done])
+    if len(swing):
+      print(f"turning a stuck wheel back at {band[0]:.0f}-{band[1]:.0f} m/s: command swing median {np.median(swing):.3f} "
+            + f"(IQR {np.percentile(swing, 25):.3f}-{np.percentile(swing, 75):.3f}, n={len(swing)})")
+  for lo, hi in ((3.0, 10.0), (10.0, 20.0), (20.0, 40.0)):
+    masks = [r["d"]["lat_active"] & ~r["d"]["pressed"] & (r["d"]["v_ego"] >= lo) & (r["d"]["v_ego"] < hi) for _, r in done]
+    minutes = sum(m.sum() for m in masks) * DT_CTRL / 60
+    if not minutes:
+      continue
+    delta = np.concatenate([np.abs(r["arms"][True] - r["arms"][False])[m] for (_, r), m in zip(done, masks, strict=True)])
+    rev = {on: np.mean([reversals_per_s(r["arms"][on], m) for (_, r), m in zip(done, masks, strict=True) if m.any()]) for on in (False, True)}
+    print(f"  {lo:.0f}-{hi:.0f} m/s ({minutes:.0f} min hands-off): command changed >0.02 on {np.mean(delta > 0.02) * 100:5.2f}%, "
+          + f">0.05 on {np.mean(delta > 0.05) * 100:5.2f}% (p99 {np.percentile(delta, 99):.3f}); "
+          + f"torque reversals {rev[False]:.1f} -> {rev[True]:.1f} per s")
+
+
 def _lane_build(segs: list[str]) -> dict[str, np.ndarray]:
   """Per modelV2: the ego lane's center and width from laneLines 1/2 at x = 0 (y right-positive, so a positive center is
   the ego left of it), the weaker line's prob, the path's curvature, speed, and who steered."""
@@ -288,6 +354,7 @@ def register(sub):
     ("torque", _torque, "hysteresis", "MoonpilotSteerHysteresis: torque reversals per second"),
     ("smooth", _smooth, "smooth", "MoonpilotPathSmooth: request lag behind the model's action"),
     ("stick", _stick, "stick", "MoonpilotSteerFrictionRamp: command change and the lurch's torque peak"),
+    ("low-friction", _low_friction, "low-friction", "MoonpilotSteerLowSpeedFriction: stick reversals, command change and torque reversals"),
     ("lane-position", _lane_position, "lanes", "where in the lane the car sits: openpilot steering against the driver"),
   ):
     p = sub.add_parser(name, help=help_text, description=help_text)

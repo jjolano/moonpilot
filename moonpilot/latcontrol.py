@@ -5,8 +5,9 @@ PI on the delay-matched error, friction compensation — because that is the par
 for. What the fork owns is the code and every number in it, so tuning happens here instead of in
 an upstream file.
 
-Seven mechanisms differ from upstream: fractional delay interpolation, fractional jerk lookahead, continuous friction deadband,
-an 8 Hz steering-angle filter, output hysteresis, plan-rate damping and a rising friction-compensation ramp.
+Eight mechanisms differ from upstream: fractional delay interpolation, fractional jerk lookahead, continuous friction deadband,
+an 8 Hz steering-angle filter, output hysteresis, plan-rate damping, a rising friction-compensation ramp and a low-speed
+friction band held in steering-angle terms.
 """
 
 import math
@@ -22,7 +23,7 @@ from openpilot.common.params import Params
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 
-from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, TORQUE_LATERAL, enabled, value
+from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, TORQUE_LATERAL, enabled, value
 
 # Error correction runs in lateral-acceleration space, where the same curvature error means less
 # lateral acceleration the slower the car goes; the speed schedule is what puts that back. These
@@ -50,17 +51,32 @@ MOONPILOT_VERSION_HYSTERESIS = 1002  # the same law with output hysteresis on
 # STEER_DAMPING's choices): off below 3 m/s (KP 30 and up), full from 5 to 15 m/s, faded out by 20 m/s, where the
 # wheel already matched the driver.
 MOONPILOT_DAMPING_SPEEDS = ([3.0, 5.0, 15.0, 20.0], [0.0, 1.0, 1.0, 0.0])
+# MoonpilotSteerLowSpeedFriction: friction compensation's quiet band and ramp are lateral-acceleration widths, which grow
+# in steering-wheel degrees as 1/v^2: on a RAV4 the 0.05 m/s^2 band is 0.36 deg of wheel at 20 m/s but 7 deg at 4 m/s,
+# with full compensation only past 28 deg, while turning a stuck wheel back takes a 0.19 command swing (median of 51
+# reversals at 3-8 m/s, `python -m moonpilot.lab low-friction`) that P alone reaches at ~1.3 deg of error at 4 m/s. Below
+# the second speed the band and ramp keep the steering-angle widths they have there, where the wheel already matched the
+# driver; below the first they stay that speed's lateral-acceleration widths, so they widen in degrees toward standstill.
+MOONPILOT_FRICTION_ANGLE_SPEEDS = (3.0, 20.0)  # m/s
 
 
-def friction_compensation(error: float, desired_jerk: float, deadzone: float, torque_params) -> float:
-  friction_input = error + MOONPILOT_JERK_GAIN * desired_jerk
-  quiet_band = max(deadzone, MOONPILOT_FRICTION_DEADBAND)
+def friction_compensation(error: float, desired_jerk: float, deadzone: float, torque_params, scale: float = 1.0) -> float:
+  # `scale` < 1 evaluates the law in the lateral-acceleration units of a faster speed (MoonpilotSteerLowSpeedFriction).
+  friction_input = (error + MOONPILOT_JERK_GAIN * desired_jerk) / scale
+  quiet_band = max(deadzone / scale, MOONPILOT_FRICTION_DEADBAND)
   friction_input = math.copysign(max(abs(friction_input) - quiet_band, 0.0), friction_input)
   return get_friction(friction_input, 0.0, FRICTION_THRESHOLD - MOONPILOT_FRICTION_DEADBAND, torque_params)
 
 
+def friction_scale(VM, v_ego: float) -> float:
+  """Lateral acceleration per steering degree at `v_ego` over that at the faster end of MOONPILOT_FRICTION_ANGLE_SPEEDS."""
+  lo, hi = MOONPILOT_FRICTION_ANGLE_SPEEDS
+  v = min(max(v_ego, lo), hi)
+  return (VM.calc_curvature(1.0, v, 0.0) * v**2) / (VM.calc_curvature(1.0, hi, 0.0) * hi**2)
+
+
 class MoonpilotLatControlTorque(LatControl):
-  def __init__(self, CP, CI, dt, hysteresis: float = 0.0, damping_t: float = 0.0, friction_rise: float = 0.0):
+  def __init__(self, CP, CI, dt, hysteresis: float = 0.0, damping_t: float = 0.0, friction_rise: float = 0.0, low_speed_friction: bool = False):
     super().__init__(CP, CI, dt)
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
@@ -82,6 +98,7 @@ class MoonpilotLatControlTorque(LatControl):
     self.held_torque: float | None = None
     self.friction_rise = friction_rise
     self.friction_state = 0.0
+    self.low_speed_friction = low_speed_friction
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     # controlsd calls this whenever torqued publishes a new fit; the limits move with the factor.
@@ -164,7 +181,8 @@ class MoonpilotLatControlTorque(LatControl):
     deadzone = curvature_deadzone * CS.vEgo**2
 
     feedforward = desired_lat_accel - params.roll * ACCELERATION_DUE_TO_GRAVITY - self.torque_params.latAccelOffset
-    friction = friction_compensation(error, desired_jerk, deadzone, self.torque_params)
+    scale = friction_scale(VM, CS.vEgo) if self.low_speed_friction else 1.0
+    friction = friction_compensation(error, desired_jerk, deadzone, self.torque_params, scale)
     if self.friction_rise > 0.0 and active:
       step = self.friction_rise * self.dt
       if friction == 0.0:
@@ -216,4 +234,5 @@ def moonpilot_latcontrol(CP, CI, dt, params: Params | None = None) -> LatControl
   if not enabled(TORQUE_LATERAL, params):
     return None
   friction_rise = MOONPILOT_FRICTION_RISE if enabled(STEER_FRICTION_RAMP, params) else 0.0
-  return MoonpilotLatControlTorque(CP, CI, dt, value(STEER_HYSTERESIS, params), value(STEER_DAMPING, params), friction_rise)
+  return MoonpilotLatControlTorque(CP, CI, dt, value(STEER_HYSTERESIS, params), value(STEER_DAMPING, params), friction_rise,
+                                   enabled(STEER_LOW_SPEED_FRICTION, params))

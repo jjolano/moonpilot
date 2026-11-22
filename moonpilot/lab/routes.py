@@ -47,6 +47,9 @@ ROUTE_SETS: dict[str, tuple[str, ...]] = {
   "rate-pause": ("00000408", "0000040d", "0000040e"),
   "latest": ("0000043f", "0000043e"),
   "recenter": (*CURVE_ROUTES, "00000413", "00000414", "00000417", "00000418", "0000043e", "0000043f", "0000044d", "0000044e", "0000044f", LURCH_EVENT[0]),
+  # Engaged drives whose code today's torque controller replays to p99 0.0014: the low-speed friction band's evidence.
+  "low-friction": ("00000450", "00000451", "0000045a", "0000045d", "0000045e", "0000045f", "00000468", "00000494", "00000495",
+                   "0000049d", "000004a6", "000004a7", "000004b9"),
 }
 
 

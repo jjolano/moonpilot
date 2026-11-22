@@ -145,6 +145,16 @@ STEER_FRICTION_RAMP = Feature(
   ),
 )
 
+STEER_LOW_SPEED_FRICTION = Feature(
+  key="MoonpilotSteerLowSpeedFriction",
+  title="low-speed friction compensation",
+  description=(
+    "moonpilot steering only. Below about 70 km/h, the push that gets a sticking wheel moving starts at the same small "
+    + "wheel error it does on the highway instead of only after a large one, so the wheel should stop sticking and then "
+    + "jumping in slow curves. It may also make the wheel busier. Restart to apply."
+  ),
+)
+
 TURN_DESIRE = Feature(
   key="MoonpilotTurnDesire",
   title="turn desire",
@@ -289,7 +299,7 @@ STEERING = Group(
   title="steering",
   description="How openpilot moves the wheel: whose controller, when a curve is entered, and whether openpilot can steer at all.",
   features=(LATERAL_ENGAGE, TORQUE_LATERAL, PATH_LOOKAHEAD, PATH_SMOOTH, PATH_RECENTER, STEER_HYSTERESIS, STEER_DAMPING, STEER_FRICTION_RAMP,
-            TURN_DESIRE),
+            STEER_LOW_SPEED_FRICTION, TURN_DESIRE),
   parked_only=True,
 )
 

@@ -65,6 +65,9 @@
     // no faster than MOONPILOT_FRICTION_RISE, so the torque that breaks the wheel loose is not
     // stored in one step; release is unthrottled. Chosen at construction, so the row takes a restart.
     {"MoonpilotSteerFrictionRamp", {PERSISTENT, BOOL, "0"}},
+    // Off by default, a test toggle: below 20 m/s the fork torque controller's friction band and ramp keep the
+    // steering-angle widths they have at 20 m/s (MOONPILOT_FRICTION_ANGLE_SPEEDS). Chosen at construction, so restart.
+    {"MoonpilotSteerLowSpeedFriction", {PERSISTENT, BOOL, "0"}},
     // On by default: below the lane-change speed threshold a turn signal
     // feeds a turn desire into the model so it steers into the corner. The
     // model's own turn prediction picks the direction.

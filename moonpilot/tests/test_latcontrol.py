@@ -15,6 +15,7 @@ from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL
 
 from moonpilot.latcontrol import (
+  MOONPILOT_FRICTION_ANGLE_SPEEDS,
   MOONPILOT_FRICTION_DEADBAND,
   MOONPILOT_FRICTION_RISE,
   MOONPILOT_JERK_LOOKAHEAD_T,
@@ -27,7 +28,7 @@ from moonpilot.latcontrol import (
   friction_compensation,
   moonpilot_latcontrol,
 )
-from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS
+from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION
 from moonpilot.tests.fakes import params
 
 # A request small enough that the controller runs inside its own limits, so the integrator
@@ -35,10 +36,11 @@ from moonpilot.tests.fakes import params
 LINEAR_REQUEST = 0.3 / 625
 
 
-def _controller(car_name=TOYOTA.TOYOTA_RAV4, hysteresis=0.0, friction_rise=0.0):
+def _controller(car_name=TOYOTA.TOYOTA_RAV4, hysteresis=0.0, friction_rise=0.0, low_speed_friction=False):
   CP = interfaces[car_name].get_non_essential_params(car_name)
   CI = interfaces[car_name](CP)
-  return MoonpilotLatControlTorque(CP.as_reader(), CI, DT_CTRL, hysteresis, friction_rise=friction_rise), VehicleModel(CP), CI
+  return MoonpilotLatControlTorque(CP.as_reader(), CI, DT_CTRL, hysteresis, friction_rise=friction_rise,
+                                   low_speed_friction=low_speed_friction), VehicleModel(CP), CI
 
 
 def _state(VEgo=25.0):
@@ -224,6 +226,9 @@ class TestMoonpilotLatControlTorque(unittest.TestCase):
     for on, expected in ((False, 0.0), (True, MOONPILOT_FRICTION_RISE)):
       with self.subTest(friction_ramp=on):
         self.assertEqual(build(STEER_FRICTION_RAMP.key, on).friction_rise, expected)
+    for on in (False, True):
+      with self.subTest(low_speed_friction=on):
+        self.assertEqual(build(STEER_LOW_SPEED_FRICTION.key, on).low_speed_friction, on)
 
   def test_friction_compensation_is_quiet_and_bounded(self):
     lac, _, _ = _controller()
@@ -388,6 +393,46 @@ class TestFrictionRamp(unittest.TestCase):
     self._states(lac, VM, 1, -0.5 / 15.0**2)
     self.assertLess(abs(lac.friction_state), abs(before))
     self.assertLessEqual(abs(lac.friction_state), MOONPILOT_FRICTION_RISE * DT_CTRL + 1e-12)
+
+
+class TestLowSpeedFriction(unittest.TestCase):
+  """MoonpilotSteerLowSpeedFriction: below the upper speed the friction band keeps its steering-angle width."""
+
+  def _held_wheel(self, on, v_ego, angle_deg, frames=200):
+    lac, VM, _ = _controller(low_speed_friction=on)
+    CS = _state(v_ego)
+    CS.steeringAngleDeg = angle_deg
+    lac_log = _run(lac, VM, CS, log.VehicleParameters.new_message(), frames)
+    return lac.friction_state, lac_log.error, lac.torque_params.friction * lac.torque_params.latAccelFactor
+
+  def test_a_low_speed_wheel_error_gets_compensated(self):
+    for v_ego in (4.0, 8.0):
+      with self.subTest(v_ego=v_ego):
+        stock, _, _ = self._held_wheel(False, v_ego, 1.0)
+        friction, error, limit = self._held_wheel(True, v_ego, 1.0)
+        self.assertEqual(stock, 0.0)  # 1 deg is inside the lateral-acceleration band at these speeds
+        self.assertGreater(abs(friction), 0.2 * limit)
+        self.assertLess(abs(friction), limit)
+        self.assertEqual(math.copysign(1.0, friction), math.copysign(1.0, error))
+
+  def test_sensor_steps_stay_quiet(self):
+    # 0.2 deg is two of the angle sensor's 0.1 deg steps: inside the band at every speed, as it is at the upper one.
+    for v_ego in (2.0, 4.0, 8.0, MOONPILOT_FRICTION_ANGLE_SPEEDS[1]):
+      with self.subTest(v_ego=v_ego):
+        self.assertEqual(self._held_wheel(True, v_ego, 0.2)[0], 0.0)
+
+  def test_unchanged_from_the_upper_speed(self):
+    for v_ego in (MOONPILOT_FRICTION_ANGLE_SPEEDS[1], 30.0):
+      with self.subTest(v_ego=v_ego):
+        outputs = []
+        for on in (False, True):
+          lac, VM, _ = _controller(low_speed_friction=on)
+          CS, torques = _state(v_ego), []
+          for k in range(300):
+            CS.steeringAngleDeg = 2.0 * math.sin(k / 15)
+            _run(lac, VM, CS, log.VehicleParameters.new_message(), 1, desired_curvature=0.5 / v_ego**2, torques=torques)
+          outputs.append(torques)
+        self.assertEqual(outputs[0], outputs[1])
 
 
 if __name__ == "__main__":
