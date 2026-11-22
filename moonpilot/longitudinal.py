@@ -615,6 +615,7 @@ class MoonpilotLongitudinalPlanner:
     self.radar_hold = None  # (last radar leadOne snapshot, a_lead, a_lead_tau, seconds held, ego travel since)
     self.source = LongitudinalPlanSource.cruise
     self.model_braking = False  # the model held a braking slot last frame: `model_release` applies
+    self.leadless_stop = False  # the model's slot holds a stop it made with no lead in front: nothing to depart (`go`)
     self.model_fade = 0.0  # seconds-scaled weight an admitted model ask has earned (`MOONPILOT_MODEL_BRAKE_FADE_T`)
     self.t_follow = None
     self.lead_leaving = False
@@ -739,9 +740,13 @@ class MoonpilotLongitudinalPlanner:
     t_follow = self.time_gap(sm, features.lead_lateral)
     err_bp = self._err_bp(sm)
     e2e = features.experimental_mode
-    # The model's stop hold yields to a departing leadOne once the model asks to go.
+    # The model's stop hold yields to a departing leadOne once the model asks to go, but only a hold made behind a lead.
+    # A stop the model made with no lead has no lead to depart: at rest radard reports any radar return 0.75-25 m ahead
+    # as leadOne (its low-speed override, modelProb 0), crossing traffic included. Route 00000494 at 1568 s: one such
+    # return, seen for 0.25 s at 14.7 m and 0.75 m/s, lifted a red-light hold while the model asked +0.001, and the
+    # cruise term had the car rolling at 0.4 m/s when the driver braked.
     one = sm['radarState'].leadOne
-    go = one.present and one.vLead > MOONPILOT_SHOULD_STOP_SPEED and sm['modelV2'].action.desiredAcceleration > 0.0
+    go = not self.leadless_stop and one.present and one.vLead > MOONPILOT_SHOULD_STOP_SPEED and sm['modelV2'].action.desiredAcceleration > 0.0
     threshold = model_release(v_ego, one.present) if self.model_braking and not go else MOONPILOT_MODEL_BRAKE_THRESHOLD
     model_accel = model_candidate(sm['modelV2'], e2e, features.model_braking, threshold)
     self.model_braking = model_accel is not None and not e2e
@@ -945,6 +950,8 @@ class MoonpilotLongitudinalPlanner:
     # at `modeld.py:68`.
     trailing = v_ego > MOONPILOT_SHOULD_STOP_SPEED and any(s == source and v_lead > MOONPILOT_SHOULD_STOP_SPEED for s, _, v_lead, *_ in lead_states)
     model_stop = not e2e and self.model_braking and not leads and v_ego <= MOONPILOT_MODEL_STOP_ENTER_SPEED and a_target < 0.0
+    # Latched by an engaged lead-less model stop; cleared once the model gives its slot back or the car moves on.
+    self.leadless_stop = not reset_state and self.model_braking and v_ego <= MOONPILOT_MODEL_STOP_ENTER_SPEED and (model_stop or self.leadless_stop)
     self.output_should_stop = (should_stop(v_ego, a_target) and not trailing) or (e2e and sm['modelV2'].action.shouldStop) or model_stop
     self.output_a_target = a_target
     self.source = source

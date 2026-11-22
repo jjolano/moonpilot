@@ -102,6 +102,27 @@ class TestFollowPolicy(unittest.TestCase):
         self.assertEqual(planner.output_should_stop, held)
         self.assertEqual(planner.output_a_target > 0.1, not held)
 
+  def test_a_return_that_appears_ahead_of_a_leadless_stop_does_not_lift_it(self):
+    """Route 00000494 at 1568 s: a red-light stop the model made with no lead. 0.6 s into the standstill radard's
+    low-speed override reported a radar return 14.6 m ahead moving 0.75 m/s (modelProb 0) for 0.25 s while the model
+    asked +0.001, and the departing-lead rule gave the slot back; the return vanished and the cruise term had the car
+    rolling at 0.4 m/s when the driver braked. Only a stop made behind a lead has one to depart; this waits for the model."""
+    planner = make_planner()
+    v = 8.0
+    while v > 0.0:
+      planner.update(inputs(v_ego=v, v_cruise_kph=62.0, model_accel=-1.2))
+      v = max(0.0, v - 1.2 * DT_MDL)
+    for _ in range(12):
+      planner.update(inputs(v_ego=0.0, v_cruise_kph=62.0, model_accel=-0.03, standstill=True))
+    held = []
+    for frame in range(40):
+      crossing = make_lead(14.6, 0.75, model_prob=0.0) if frame < 5 else None
+      planner.update(inputs(v_ego=0.0, v_cruise_kph=62.0, model_accel=0.01, lead=crossing, standstill=True))
+      held.append(planner.output_should_stop and planner.output_a_target < 0.1)
+    self.assertTrue(all(held))
+    planner.update(inputs(v_ego=0.0, v_cruise_kph=62.0, model_accel=0.15, standstill=True))  # the model asks to go
+    self.assertFalse(planner.output_should_stop)
+
   def test_speeding_up_after_a_brake_rebuilds_at_the_drivers_pace(self):
     """Rolling out of a brake (routes 00000410 at 7.6 m/s, 00000414 at 11.5 m/s) the cruise rung came back
     at the 1.5 m/s^3 comfort jerk and peaked 1.5 / 1.21 m/s^2; over 210 manual brake-then-gas episodes
