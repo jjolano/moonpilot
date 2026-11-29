@@ -67,6 +67,12 @@ def _path(curvature, v_path=20.0, x=None):
   return model
 
 
+def _targets(*args, **kwargs) -> CurveTarget:
+  target = curve_targets(*args, **kwargs)
+  assert target is not None
+  return target
+
+
 class TestLatAccelBudget(unittest.TestCase):
   def test_flat_road_is_the_budget_itself(self):
     self.assertAlmostEqual(float(lat_accel_budget(1.0, 0.0)), MOONPILOT_CURVE_A_LAT, delta=1e-12)
@@ -110,35 +116,35 @@ class TestCurveTargets(unittest.TestCase):
     caller can account for since then: the returned `x` is exactly that much closer, which is what
     makes it meters ahead of the car now for the command and the published rollout alike."""
     model = _path(0.004)
-    base = curve_targets(model, True)
-    shifted = curve_targets(model, True, ahead=2.0)
+    base = _targets(model, True)
+    shifted = _targets(model, True, ahead=2.0)
     np.testing.assert_allclose(shifted.x, base.x - 2.0, atol=1e-12)
     np.testing.assert_allclose(shifted.v, base.v, atol=1e-12)
     for ahead in (0.0, -1.0, float("nan"), float("inf")):
       with self.subTest(ahead=ahead):
-        np.testing.assert_allclose(curve_targets(model, True, ahead=ahead).x, base.x, atol=1e-12)
+        np.testing.assert_allclose(_targets(model, True, ahead=ahead).x, base.x, atol=1e-12)
 
   def test_a_constant_radius_gives_the_budget_speed(self):
     curv = 0.004
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     self.assertIsNotNone(target)
     expected = math.sqrt(MOONPILOT_CURVE_A_LAT / curv)
     self.assertTrue(np.allclose(target.v, expected, atol=1e-9))
 
   def test_the_route_calibrated_budget_brakes_a_moderate_entry(self):
     curv = 0.0045
-    target = curve_targets(_path(curv, v_path=20.0), True)
+    target = _targets(_path(curv, v_path=20.0), True)
     self.assertLess(curve_accel(20.0, float(target.x[0]) - 50.0, target), 0.0)
     self.assertAlmostEqual(float(target.v[0]), math.sqrt(MOONPILOT_CURVE_A_LAT / curv), delta=1e-5)
 
   def test_a_spurious_curvature_cannot_ask_for_a_stop(self):
-    target = curve_targets(_path(0.5), True)
+    target = _targets(_path(0.5), True)
     self.assertTrue(np.allclose(target.v, MOONPILOT_CURVE_V_MIN, atol=1e-9))
 
   def test_the_preview_window_is_bounded(self):
     """Past `MOONPILOT_CURVE_PREVIEW_T` the prediction is not worth braking on, so those samples are
     not admitted at all."""
-    target = curve_targets(_path(0.004), True)
+    target = _targets(_path(0.004), True)
     keep = T_IDXS <= MOONPILOT_CURVE_PREVIEW_T
     self.assertEqual(len(target.x), int(keep.sum()))
     self.assertTrue(np.all(T_IDXS[keep] <= MOONPILOT_CURVE_PREVIEW_T))
@@ -151,7 +157,7 @@ class TestCurveTargets(unittest.TestCase):
     model.position = log.XYZTData.new_message(x=X_IDXS.tolist())
     model.velocity = log.XYZTData.new_message(x=np.zeros(len(X_IDXS)).tolist())
     model.orientationRate = log.XYZTData.new_message(z=np.full(len(X_IDXS), psi_rate).tolist())
-    target = curve_targets(model, True)
+    target = _targets(model, True)
     self.assertTrue(np.all(np.isfinite(target.v)))
     expected = math.sqrt(MOONPILOT_CURVE_A_LAT / (psi_rate / MOONPILOT_CURVE_MIN_PATH_SPEED))
     self.assertTrue(np.allclose(target.v, expected, rtol=1e-5))
@@ -163,7 +169,7 @@ class TestCurveTargets(unittest.TestCase):
     dk_ds = 1e-4
     curv = dk_ds * X_IDXS  # κ linear in x, so np.gradient reads dk_ds exactly
     keep = T_IDXS <= MOONPILOT_CURVE_PREVIEW_T
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     self.assertEqual(len(target.v), int(keep.sum()))
     v_jerk = (MOONPILOT_CURVE_J_LAT / dk_ds) ** (1.0 / 3.0)
     v_accel = np.sqrt(MOONPILOT_CURVE_A_LAT / np.maximum(curv[keep], 1e-6))
@@ -175,7 +181,7 @@ class TestCurveTargets(unittest.TestCase):
     """`np.gradient` of a constant is zero, so the ceiling stops binding and the accel target is what
     governs — the far end of the ramp above, checked as its own case."""
     curv = 0.002
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     self.assertAlmostEqual(float(target.v[-1]), math.sqrt(MOONPILOT_CURVE_A_LAT / curv), delta=1e-5)
 
   def test_a_ten_meter_ramp_still_governs(self):
@@ -185,7 +191,7 @@ class TestCurveTargets(unittest.TestCase):
     (measured here: 20.7 m/s against the budget's 42 at that sample). It still governs, which is the
     point: the entry is slowed before the budget would slow it."""
     ramp = np.clip((X_IDXS - 20.0) / 10.0, 0.0, 1.0) * 0.004
-    target = curve_targets(_path(ramp), True)
+    target = _targets(_path(ramp), True)
     keep = T_IDXS <= MOONPILOT_CURVE_PREVIEW_T
     v_jerk = (MOONPILOT_CURVE_J_LAT / 4e-4) ** (1.0 / 3.0)
     inside = (target.x >= 20.0) & (target.x <= 30.0) & (ramp[keep] < 0.004)
@@ -209,7 +215,7 @@ class TestCurveTargets(unittest.TestCase):
     """
     curv = np.full(len(X_IDXS), 0.001)
     curv[1] += 4e-4  # X_IDXS[1] = 0.19 m, 0.19 m from the sample before it and 0.56 m from the one after
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     keep = T_IDXS <= MOONPILOT_CURVE_PREVIEW_T
     v_budget = np.sqrt(MOONPILOT_CURVE_A_LAT / np.maximum(curv[keep], 1e-6))
     self.assertEqual(len(target.v), int(keep.sum()))
@@ -224,14 +230,14 @@ class TestCurveTargets(unittest.TestCase):
   def test_a_nan_sample_is_dropped_rather_than_planned_on(self):
     curv = np.full(len(X_IDXS), 0.004)
     curv[3] = np.nan
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     self.assertLess(len(target.x), len(X_IDXS))
     self.assertTrue(np.all(np.isfinite(target.x)) and np.all(np.isfinite(target.v)))
 
   def test_the_scale_slows_the_target(self):
     curv = 0.004
-    plain = float(curve_targets(_path(curv), True).v[0])
-    scaled = float(curve_targets(_path(curv), True, scale=1.25).v[0])
+    plain = float(_targets(_path(curv), True).v[0])
+    scaled = float(_targets(_path(curv), True, scale=1.25).v[0])
     # the message's own arrays are Float32, so the readback carries its precision
     self.assertTrue(math.isclose(plain, math.sqrt(MOONPILOT_CURVE_A_LAT / curv), rel_tol=1e-5))
     self.assertTrue(math.isclose(scaled, math.sqrt(MOONPILOT_CURVE_A_LAT / 1.25 / curv), rel_tol=1e-5))
@@ -241,17 +247,17 @@ class TestCurveTargets(unittest.TestCase):
 class TestCurveAccel(unittest.TestCase):
   def test_the_pre_brake_arrives_at_the_curve_at_its_target(self):
     curv, gap = 0.004, 150.0
-    target = curve_targets(_path(curv), True)
+    target = _targets(_path(curv), True)
     x_ego = float(target.x[0]) - gap
     self.assertAlmostEqual(curve_accel(25.0, x_ego, target), (math.sqrt(MOONPILOT_CURVE_A_LAT / curv) ** 2 - 25.0**2) / (2 * gap), delta=1e-6)
 
   def test_a_tight_curve_close_in_clamps_to_the_terms_floor(self):
-    target = curve_targets(_path(0.05), True)
+    target = _targets(_path(0.05), True)
     self.assertEqual(curve_accel(30.0, float(target.x[0]) - 10.0, target), MOONPILOT_CURVE_ACCEL_MIN)
 
   def test_the_denominator_is_floored(self):
     """A sample a hair ahead of the car divides by `MOONPILOT_CURVE_MIN_SLACK`, not by ~0."""
-    target = curve_targets(_path(0.004), True)
+    target = _targets(_path(0.004), True)
     self.assertEqual(curve_accel(30.0, float(target.x[0]) - 1e-9, target), MOONPILOT_CURVE_ACCEL_MIN)
     self.assertTrue(MOONPILOT_CURVE_MIN_SLACK > 0.0)
 
@@ -271,7 +277,7 @@ class TestCurveAccel(unittest.TestCase):
     self.assertEqual(curve_accel(12.7, 0.0, late), MOONPILOT_CURVE_ACCEL_MIN)
 
   def test_the_inactive_sentinel_is_accel_max(self):
-    target = curve_targets(_path(0.004), True)
+    target = _targets(_path(0.004), True)
     self.assertEqual(curve_accel(25.0, 0.0, None), ACCEL_MAX)  # no candidate
     self.assertEqual(curve_accel(5.0, 0.0, target), ACCEL_MAX)  # every target above the ego speed
     self.assertEqual(curve_accel(25.0, float(target.x[-1]) + 1.0, target), ACCEL_MAX)  # all behind us

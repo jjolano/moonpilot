@@ -1,8 +1,9 @@
 """lagd replays: the fork estimator per route, the stock estimator per speed band, and the closed loop."""
 import math
+from collections.abc import Callable
+from typing import cast
 
 import numpy as np
-from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.cereal import messaging
 from openpilot.cereal.services import SERVICE_LIST
@@ -12,7 +13,7 @@ from openpilot.selfdrive.locationd.lagd import LateralLagEstimator, MAX_LAG, MIN
 from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.lagd import MoonpilotLagEstimator
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s
+from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, lag_s
 from moonpilot.lab.lateral import action, extract as lateral_extract
 from moonpilot.lab.routes import add_routes_arg
 
@@ -59,7 +60,7 @@ def _blocks(learner) -> list[float]:
 def _replay(route: str, root: str, stock: bool = False, band: tuple[float, float] | None = None) -> dict:
   """One route through `main()`'s loop from an empty cache: messages sorted by logMonoTime, update_estimate every 5th deviceMotion."""
   d = extract(route, root)
-  CP = messaging.log_from_bytes(d["cp"].tobytes(), car.CarParams)
+  CP = decode_car_params(d["cp"].tobytes())
   dt = 1. / SERVICE_LIST["deviceMotion"].frequency
   learner = LateralLagEstimator(CP, dt) if stock else MoonpilotLagEstimator(CP, dt)
   if band is not None:
@@ -127,10 +128,12 @@ def _closed(args):
     last, err = _print_replay(route, r)
     first = next((row for row in r["logged"] if row[2] > 0), None)
     d = lateral_extract(route, args.root)
-    CP = messaging.log_from_bytes(d["cp"].tobytes(), car.CarParams)
+    CP = decode_car_params(d["cp"].tobytes())
     vm = VehicleModel(CP)
     vm.update_params(float(np.median(d["stiffness"])), float(np.median(d["steer_ratio"])))
-    measured = -vm.calc_curvature(np.radians(d["angle"] - d["angle_offset"]), d["v_ego"], d["roll"])
+    # The bicycle equations broadcast over these arrays; opendbc annotates the scalar control-path use.
+    curvature = cast(Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray], vm.calc_curvature)
+    measured = -curvature(np.radians(d["angle"] - d["angle_offset"]), d["v_ego"], d["roll"])
     mask = d["lat_active"] & (d["v_ego"] > 10.0)
     wheel, model = lag_s(d["curvature"], measured, mask), lag_s(action(d), measured, mask)
     # The doc's "cross-correlation" reading of the same pair: upstream's own masked-NCC peak, no smoothing.

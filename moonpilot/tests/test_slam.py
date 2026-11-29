@@ -12,8 +12,10 @@ from pathlib import Path
 from unittest import mock
 
 from openpilot.cereal import messaging
-
 from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY
+import openpilot.selfdrive.test.longitudinal_maneuvers.maneuver as maneuver_mod
+from openpilot.selfdrive.test.longitudinal_maneuvers.test_longitudinal import create_maneuvers
+from openpilot.system.manager.process import PythonProcess
 from moonpilot.slam import (
   MOONPILOT_SLAM_CORR_STD_MAX,
   MOONPILOT_SLAM_CORR_STD_MIN,
@@ -315,13 +317,11 @@ class TestUpstreamManeuverWithCorrection(unittest.TestCase):
     return plant_planner(ego_correction=correction), None
 
   def _run(self, correction):
-    import openpilot.selfdrive.test.longitudinal_maneuvers.plant as plant_mod
-    from openpilot.selfdrive.test.longitudinal_maneuvers.test_longitudinal import create_maneuvers
-
     factory, _ = self._planner(correction)
     maneuver = next(m for m in create_maneuvers({"force_decel": False}) if m.title == self.TITLE)
-    with mock.patch.object(plant_mod, "LongitudinalPlanner", factory):
+    with mock.patch.object(maneuver_mod, "LongitudinalPlanner", factory):
       valid, logs = maneuver.evaluate()
+
     self.assertTrue(valid)  # no contact, no stall, and still decelerating to the stop
     return logs
 
@@ -541,6 +541,7 @@ class TestWiring(unittest.TestCase):
 
     writers = [p for p in procs.MOONPILOT_PROCS if p.name == "leadd"]
     self.assertEqual(len(writers), 1)
+    assert isinstance(writers[0], PythonProcess)
     self.assertEqual(writers[0].module, "moonpilot.leadd")
     self.assertNotIn("slamd", [p.name for p in procs.MOONPILOT_PROCS])
 

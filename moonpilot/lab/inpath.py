@@ -13,13 +13,11 @@ from contextlib import contextmanager
 from itertools import islice, pairwise
 
 import numpy as np
-from openpilot.cereal import messaging
 from openpilot.common.realtime import DT_MDL
 from openpilot.tools.lib.logreader import LogReader
-from opendbc.car.structs import car
 
 from moonpilot.lab.routes import add_routes_arg
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, runs
+from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, runs
 from moonpilot.lab import planner as lab_planner
 from moonpilot.lead import (
   MOONPILOT_INPATH_RC,
@@ -115,7 +113,7 @@ def _latch_build(_segs, root, route):
   """The planner's own `time_gap` on every row of the drive: returns (t_follow, lead_leaving). Only that method runs,
   which is every state it has, so the numbers equal a full replay's at a hundredth of the cost."""
   data = lab_planner.extract(route, root)
-  cp = messaging.log_from_bytes(data["cp"].tobytes(), car.CarParams)
+  cp = decode_car_params(data["cp"].tobytes())
   reader = lab_planner.ExtractReader(data)
   out = []
   with _replay_env(route, root) as clock:

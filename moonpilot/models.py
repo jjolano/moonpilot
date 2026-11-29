@@ -402,7 +402,9 @@ def _boot_entry(entry: dict) -> dict:
   kind = entry.get("kind")
   if kind not in (modelprotocols.BUNDLED, modelprotocols.CUSTOM):
     kind = modelprotocols.BUNDLED
-  members = entry.get("members") if isinstance(entry.get("members"), dict) else {}
+  members = entry.get("members")
+  if not isinstance(members, dict):
+    members = {}
   return {
     "kind": kind,
     "id": str(entry.get("id", "")),

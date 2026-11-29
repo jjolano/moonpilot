@@ -21,7 +21,7 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
-import openpilot.selfdrive.test.longitudinal_maneuvers.plant as plant_mod
+import openpilot.selfdrive.test.longitudinal_maneuvers.maneuver as maneuver_mod
 from openpilot.selfdrive.test.longitudinal_maneuvers.test_longitudinal import create_maneuvers
 
 
@@ -1879,13 +1879,12 @@ class TestModelBraking(unittest.TestCase):
 
 
 class TestUpstreamManeuvers(unittest.TestCase):
-  """Upstream's maneuver suite, run through the seam: the plant builds whatever the seam returns,
-  so patching the symbol it binds is exactly how plannerd picks the fork planner."""
+  """Run upstream's complete maneuver suite with its planner constructor bound to the fork."""
 
   def test_upstream_maneuvers_pass(self):
     for e2e, force_decel in itertools.product([True, False], repeat=2):
       factory = plant_planner(params=params(overrides={"MoonpilotExperimentalMode": e2e}))
-      with mock.patch.object(plant_mod, "LongitudinalPlanner", factory):
+      with mock.patch.object(maneuver_mod, "LongitudinalPlanner", factory):
         for maneuver in create_maneuvers({"force_decel": force_decel}):
           with self.subTest(title=maneuver.title, e2e=e2e, force_decel=force_decel):
             valid, _ = maneuver.evaluate()

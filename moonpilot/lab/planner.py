@@ -33,7 +33,9 @@ from moonpilot.features import BRAKE_BAND, ENGINE_COAST
 from moonpilot.longcontrol import MoonpilotLongControl
 from moonpilot.longitudinal import MOONPILOT_STOP_REST, LongitudinalPlanSource, MoonpilotLongitudinalPlanner, lead_band
 from moonpilot.tests.harness import fly, inputs, lead, planner as make_planner, plant_planner
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s, manual_authority, moving_mean, param_index, p95_abs_err, route_moving_mean, runs
+from moonpilot.lab import (
+  DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, lag_s, manual_authority, moving_mean, param_index, p95_abs_err, route_moving_mean, runs,
+)
 from moonpilot.lab.routes import STOP_SHAPE_ROUTE, add_calibration_arg, add_routes_arg
 
 EXTRACT_VERSION = 2
@@ -164,7 +166,7 @@ def replay_params(route, root, overrides=None):
 
 
 def replay(route, data, root=DEFAULT_ROOT, overrides=None, details=False):
-  cp = messaging.log_from_bytes(data["cp"].tobytes(), car.CarParams)
+  cp = decode_car_params(data["cp"].tobytes())
   params = replay_params(route, root, overrides)
   clock = ReplayClock()
   planner = MoonpilotLongitudinalPlanner(cp, params=params, clock=clock)
@@ -316,7 +318,7 @@ def _lamps_build(segs):
   parser, times, on = None, [], []
   for msg in LogReader(segs, sort_by_time=True):
     if msg.which() == "carParams" and parser is None:
-      cp = messaging.log_from_bytes(msg.carParams.as_builder().to_bytes(), car.CarParams)
+      cp = decode_car_params(msg.carParams.as_builder().to_bytes())
       parser = CANParser(DBC[cp.carFingerprint][Bus.pt], [("VSC1S07", 50)], 0)
     elif msg.which() == "can" and parser is not None:
       frames = [[c.address, bytes(c.dat), c.src] for c in msg.can if c.address == LAMP_ADDRESS and c.src == 0]
@@ -495,7 +497,7 @@ def _longcontrol(args):
       continue
     # The replayed plan, held at the value the planner last published, on the control ticks.
     held = np.clip(np.searchsorted(plan["t"], c["t"] * 1e-9, side="right") - 1, 0, len(replayed) - 1)
-    cp = messaging.log_from_bytes(d["cp"].tobytes(), car.CarParams)
+    cp = decode_car_params(d["cp"].tobytes())
     ci = interfaces[cp.carFingerprint](cp)
     out_logged, out_replayed = np.zeros(len(c["t"])), np.zeros(len(c["t"]))
     for target, out in ((c["a_target"], out_logged), (replayed[held], out_replayed)):

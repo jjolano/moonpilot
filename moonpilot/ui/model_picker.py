@@ -12,14 +12,14 @@ protocol the recipe needs.
 """
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 import raylib_nb as rl
 
 from moonpilot import modelstatus, modelview, models
 from openpilot.common.params import Params
 from openpilot.system.ui.lib.application import FontWeight, MousePos, TextAlignment, TextAlignmentVertical, gui_app
-from openpilot.system.ui.widgets import DialogResult, Widget
+from openpilot.system.ui.widgets import DialogResult
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
 from openpilot.system.ui.widgets.keyboard import Keyboard
 from openpilot.system.ui.widgets.label import gui_label
@@ -90,20 +90,6 @@ class Row(Button):
     super()._handle_mouse_release(mouse_pos)
 
 
-class TreeScroller(Scroller):
-  """A `Scroller` whose rows can be swapped. The tree is rebuilt on every tap, and a fresh scroller
-  would drop the driver's scroll position -- `show_event` resets the offset, and the dialog is shown
-  once."""
-
-  def replace(self, items: Sequence[Widget]) -> None:
-    self._items = list(items)
-    for item in items:
-      item.set_touch_valid_callback(self.scroll_panel.is_touch_valid)
-
-  @property
-  def rows(self) -> list[Widget]:
-    return self._items
-
 
 class ModelTreeDialog(MultiOptionDialog):
   """The model picker for one kind. It opens on the model in effect and hands the chosen recipe to
@@ -122,7 +108,8 @@ class ModelTreeDialog(MultiOptionDialog):
     super().__init__(modelview.TITLE_SELECT_MODEL, [], "", FontWeight.MEDIUM, callback=self._committed)
     self.current = models.desired(params, kind)
     self._selection, self._listed = self._row_for(self.current)
-    self.scroller = TreeScroller([], spacing=LIST_ITEM_SPACING)
+    self._rows: list[Row] = []
+    self.scroller = Scroller([], spacing=LIST_ITEM_SPACING)
     self.search = Button(self._search_text, click_callback=self._open_search, font_size=ROW_FONT_SIZE, font_weight=FontWeight.MEDIUM)
     self._rebuild()
 
@@ -140,7 +127,7 @@ class ModelTreeDialog(MultiOptionDialog):
 
   def _rebuild(self) -> None:
     """The visible rows, from the groups, the query and the expansion state."""
-    rows: list[Widget] = []
+    rows: list[Row] = []
     starred = modelview.favorites(self._params)
     if self._listed and modelview.matches_query(self._selection, self._query, self._kind):
       # The model in effect leads the picker, as it leads sunnypilot's, so a driver never has to
@@ -154,7 +141,12 @@ class ModelTreeDialog(MultiOptionDialog):
       rows.append(Row(lambda label=label, open_=open_: f"{'-' if open_ else '+'} {label}", on_select=lambda label=label: self._toggle(label)))
       if open_:
         rows += [self._model_row(row, 1, starred) for row in group_rows]
-    self.scroller.replace(rows)
+    offset = self.scroller.scroll_panel.offset
+    self.scroller = Scroller([], spacing=LIST_ITEM_SPACING)
+    self.scroller.scroll_panel.set_offset(offset)
+    self._rows = rows
+    for row in rows:
+      self.scroller.add_widget(row)
 
   def _model_row(self, entry: dict | None, indent: int, starred: set[str]) -> Row:
     selection = modelview.row_selection(entry)
@@ -239,7 +231,7 @@ class ModelTreeDialog(MultiOptionDialog):
 
     options_y = content.y + TITLE_FONT_SIZE + ITEM_SPACING
     options = rl.Rectangle(content.x, options_y, content.width, buttons_y - HINT_HEIGHT - ITEM_SPACING * 2 - options_y)
-    for row in self.scroller.rows:
+    for row in self._rows:
       row.set_rect(rl.Rectangle(0, 0, options.width, ITEM_HEIGHT))
     self.scroller.render(options)
 

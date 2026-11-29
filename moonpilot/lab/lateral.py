@@ -13,16 +13,14 @@ from typing import NamedTuple
 import numpy as np
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.structs import car
 from opendbc.car.vehicle_model import VehicleModel
-import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.curvature import MOONPILOT_PREVIEW_MIN_SPEED, PathSmooth, curvature_reference
 from moonpilot.features import PATH_SMOOTH, STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand, lag_s, param_index, predates, reversals_per_s, runs
+from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, lag_s, param_index, predates, reversals_per_s, runs
 from moonpilot.latcontrol import MOONPILOT_FRICTION_RISE, MoonpilotLatControlTorque
 from moonpilot.lab.routes import LURCH_EVENT, add_routes_arg
 
@@ -117,7 +115,7 @@ def as_driven(route: str, root: str = DEFAULT_ROOT) -> TorqueConfig:
 def replay_torque(d: dict[str, np.ndarray], cfg: TorqueConfig, lac_out: list | None = None) -> np.ndarray:
   """The fork torque controller's output per frame (carControl's sign), driven the way controlsd drives it.
   Pass `lac_out` to collect each frame's torque log."""
-  CP = messaging.log_from_bytes(d["cp"].tobytes(), car.CarParams)
+  CP = decode_car_params(d["cp"].tobytes())
   lac = MoonpilotLatControlTorque(CP, interfaces[CP.carFingerprint](CP), DT_CTRL, cfg.hysteresis, cfg.damping_t, cfg.friction_rise,
                                   cfg.low_speed_friction)
   VM = VehicleModel(CP)

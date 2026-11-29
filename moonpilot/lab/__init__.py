@@ -25,6 +25,8 @@ from functools import cache
 
 import numpy as np
 
+from opendbc.car.structs import car
+from openpilot.cereal import messaging
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.tools.lib.logreader import LogReader
 from moonpilot.lab.routes import DEFAULT_ROOT as DEFAULT_ROOT
@@ -56,6 +58,20 @@ def segments(route: str, root: str = DEFAULT_ROOT) -> list[str]:
   if not paths:
     raise FileNotFoundError(f"no {route}--*/rlog.zst under {root}")
   return sorted(paths, key=lambda p: int(os.path.basename(os.path.dirname(p)).rsplit("--", 1)[1]))
+
+
+def decode_car_params(payload: bytes):
+  """Decode an extracted CarParams, including logs recorded before the mass normalization."""
+  cp = messaging.log_from_bytes(payload, car.CarParams)
+  if cp.deprecated.mass <= 0:
+    return cp
+
+  from openpilot.selfdrive.test.process_replay.migration import migrate_carParams
+
+  event = messaging.new_message("carParams")
+  event.carParams = cp
+  [(_, migrated)], _, _ = migrate_carParams([(0, event.as_reader())])
+  return migrated.carParams
 
 
 def cached(route: str, name: str, version: int, root: str, build) -> dict[str, np.ndarray]:

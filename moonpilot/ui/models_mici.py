@@ -172,7 +172,7 @@ class InstalledPage(widgets_mici.Page):
       rebuild.set_enabled(row_state["rebuild_enabled"])
       if not present:
         continue
-      info.set_text(modelview.display_name(entry or {}))
+      entry = entry or {}
       info.set_value(f"{entry.get('state', '')} {modelview.human_size(int(entry.get('size', 0)))}".strip())
 
 

@@ -190,9 +190,9 @@ def _burst_replay(job):
       leads = [lead for lead in leads if lead[1] <= max(far_headway * v_ego, BURST_FAR_MIN_GAP)]
     accel, source = policy0(v_ego, leads, *a, **k)
     if not calls:  # the live call; the plan rollout's follow
-      cruise = policy0(v_ego, [], *a[:3], None, *a[4:], **k)[0]  # ty: ignore[too-many-positional-arguments]  # the same call, no leads, no model
+      cruise = policy0(v_ego, [], *a[:3], None, *a[4:], **k)[0]  # the same call, no leads, no model
       # the set-speed ladder alone: the same, with curve speed, the in-curve hold, the squeeze and the curve-exit cap all lifted
-      ladder = policy0(v_ego, [], *a[:3], None, *a[4:], **{**k, "curve": None, "v_hold": math.inf,  # ty: ignore[too-many-positional-arguments]
+      ladder = policy0(v_ego, [], *a[:3], None, *a[4:], **{**k, "curve": None, "v_hold": math.inf,
                                                              "squeeze": longitudinal.ACCEL_MAX, "exit_cap": longitudinal.ACCEL_MAX})[0]
       asks = [(float(gap), float(v_lead), float(extra[-1]) if extra else 0.0, longitudinal.lead_accel(v_ego, gap, v_lead, a_lead, a[1], *extra))
               for _, gap, v_lead, a_lead, *extra in leads]

@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+import unittest
+from typing import cast
 
 from moonpilot import modelprotocols, models
 
@@ -10,14 +12,14 @@ class TempStoreMixin:
     import tempfile
     from unittest import mock
 
-
+    add_cleanup = cast(unittest.TestCase, self).addCleanup
     self.tmp = tempfile.TemporaryDirectory()
-    self.addCleanup(self.tmp.cleanup)
+    add_cleanup(self.tmp.cleanup)
     for patcher in (
       mock.patch.object(models.paths, "data_dir", lambda feature: os.path.join(self.tmp.name, feature)),
     ):
       patcher.start()
-      self.addCleanup(patcher.stop)
+      add_cleanup(patcher.stop)
     os.makedirs(models.packages_dir(), exist_ok=True)
 
 

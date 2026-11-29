@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 
@@ -42,11 +43,12 @@ def _fly_stop(test, fail_at, fails, check):
   """15 m/s onto a stopped lead 40 m out, the state advanced along a clean MPC's plan; a twin is fed the same state and
   fails `fails` solve() calls from frame `fail_at`. `check(frame, clean, faulted)` runs from that frame on."""
   clean, faulted = LongitudinalMpc(), LongitudinalMpc()
-  faulted.solver = _FailNext(faulted.solver)
+  solver = _FailNext(faulted.solver)
+  cast(Any, faulted).solver = solver
   v, a, gap = 15.0, 0.0, 40.0
   for frame in range(fail_at + 20):
     if frame == fail_at:
-      faulted.solver.fail = fails
+      solver.fail = fails
     for mpc in (clean, faulted):
       _step(mpc, v, a, _radar(gap, 0.0))
     if frame >= fail_at:

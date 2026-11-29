@@ -8,7 +8,7 @@ from unittest import mock
 
 from moonpilot import deps, paths
 from moonpilot.features import FEATURES, Feature
-from moonpilot.tests.fakes import ABSENT, feature as make_feature, params
+from moonpilot.tests.fakes import ABSENT, FakeParams, feature as make_feature, params
 
 
 class TestAvailability(unittest.TestCase):
@@ -91,7 +91,7 @@ class TestActivation(unittest.TestCase):
 
 class TestStatusAndRetry(unittest.TestCase):
   def test_status_writes_only_when_changed(self):
-    store = params(on=False)
+    store = FakeParams(on=False)
     deps.put_status(store, deps.WAITING_NETWORK, "Waiting for a network.")
     deps.put_status(store, deps.WAITING_NETWORK, "Waiting for a network.")
     self.assertEqual(store.puts, {deps.STATUS_KEY: "waiting-network Waiting for a network."})

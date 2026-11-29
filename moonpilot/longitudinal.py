@@ -26,7 +26,7 @@ toggles are read per frame.
 The delay estimate, lead law, and measured behavior are described in ``moonpilot/docs/longitudinal.md``.
 """
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 import math
 import time
 from types import SimpleNamespace
@@ -85,7 +85,7 @@ from moonpilot.state import moonpilot_state
 
 class Lead(NamedTuple):
   source: int
-  lead: object
+  lead: Any  # a cereal LeadData message or the synthetic radar-hold snapshot
   a_lead: float
   a_lead_tau: float
   a_slow: float
@@ -799,12 +799,13 @@ class MoonpilotLongitudinalPlanner:
         leads.append(Lead(source, lead, a_lead, a_lead_tau, estimator.a_slow))
     # FCW keeps both slots: dedupe only the planner candidates, not the warning inputs.
     fcw_leads = list(leads)
-    one, two = (lead for _, lead, *_ in leads) if len(leads) == 2 else (None, None)
-    if one is not None and one.radar and two.radar and same_car(one, two):
-      # radard matches both model leads to the nearest radar track, so a stopped car often fills both
-      # slots, on two tracks of its own. One vehicle is one candidate: two noisy readings of it under
-      # `min` hand the winning slot back and forth and the command pulses (route 00000400 seg 4).
-      leads.pop()
+    if len(leads) == 2:
+      one, two = leads[0].lead, leads[1].lead
+      if one.radar and two.radar and same_car(one, two):
+        # radard matches both model leads to the nearest radar track, so a stopped car often fills both
+        # slots, on two tracks of its own. One vehicle is one candidate: two noisy readings of it under
+        # `min` hand the winning slot back and forth and the command pulses (route 00000400 seg 4).
+        leads.pop()
     leads += self._radar_hold(sm['radarState'].leadOne, leads, v_ego)
 
     # Predict each input to the command's application time; compensate the radar message's age separately.

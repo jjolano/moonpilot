@@ -5,7 +5,7 @@ import numpy as np
 from openpilot.tools.lib.logreader import LogReader
 from moonpilot.engage import ActuatorGate
 from moonpilot.features import LATERAL_ENGAGE
-from moonpilot.lab import DEFAULT_ROOT, cached, drive_config, expand
+from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand
 from moonpilot.lab.routes import add_routes_arg
 
 EXTRACT_VERSION = 3
@@ -56,10 +56,7 @@ class _CarState:
 
 
 def replay(d, enabled=True):
-  from moonpilot.engage import car
-  from openpilot.cereal.messaging import log_from_bytes
-
-  CP = log_from_bytes(d["cp"].tobytes(), car.CarParams)
+  CP = decode_car_params(d["cp"].tobytes())
   # The fakes stand in for Params and the cereal readers: duck-typed on the fields the gate reads.
   gate = ActuatorGate(CP, _Params(enabled))  # ty: ignore[invalid-argument-type]  # a Params stand-in
   cs = _CarState()
