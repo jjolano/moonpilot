@@ -34,7 +34,7 @@ Three things are this module's own:
   excites in corners. A longitudinal estimate should converge inside one drive, so a block here is
   5 s: `MOONPILOT_LAG_BLOCK_SIZE = 20` accepted estimates at that 4 Hz cadence. The block count and
   the number of blocks needed are upstream's, which puts the first usable estimate 25 s after the
-  window fills (5 blocks × 5 s) and the ring at 250 s.
+  window fills (5 blocks of 5 s) and the ring at 250 s.
 - **The window fill.** `Points` prefills its deque with zeros and `okay=False`, so `lagd`'s
   `points_enough` — `num_points >= okay_window_sec / dt`, against a deque that is always full — is
   true from the first frame, and the masked moving average returns NaN for the unfilled region, which
@@ -68,7 +68,7 @@ attempts, of which **82 % lack valid samples**, 14 % fail the confidence gate an
 the attempts that clear both quality gates read 0.245 s (sd 0.016) and 0.350 s (sd 0.043), i.e. the
 estimator is right where it can speak. What it cannot do is speak often enough: those drives reach
 **1 block of the 5** a trusted mean needs, and a sweep of the sizing constants changes nothing —
-window 40/90/120/180 s × valid gate 5/15/25 s × speed gate 1/2/5 m/s all end at 0 trusted blocks,
+window 40/90/120/180 s, valid gate 5/15/25 s, and speed gate 1/2/5 m/s all end at 0 trusted blocks,
 best case 1. The gate is not mis-tuned, the evidence is thin. Carrying the count across drives is
 therefore the one lever the data supports: a drive that earns a block adds it to what earlier drives
 left, the mean is applied only once the blocks are there, and `MAX_LAG_STD` is what checks that the
@@ -79,7 +79,7 @@ the completed blocks themselves and is what a boot resumes (`persisted_blocks`, 
 zeroing the spread `MAX_LAG_STD` checks. The value and count stay beside it as `modeld`'s summary.
 
 Two more numbers from the same run, both worth knowing before reading a device result. Where the
-estimator did get to run it reported 0.33–0.40 s with NCC 0.965–0.986, and an independent high-pass
+estimator did get to run it reported 0.33 to 0.40 s with NCC 0.965 to 0.986, and an independent high-pass
 lag scan of the same data — which shares no machinery with `lagd` — peaks at 0.34 s (r 0.576 against
 0.510 at zero lag, and ~0.01 against a shuffled command), so the chain is measurably slower than the
 0.15 s this car's `carParams` actually carry. But the identification is soft: 99.8 % of the command's

@@ -41,7 +41,7 @@ class TestCorridorBounds(unittest.TestCase):
 
   def test_sample_outside_edge_span_is_unknown(self):
     xs = [10.0, 100.0]
-    left, right = corridor_bounds(_edge(xs, [-3.0, -3.0]), _edge(xs, [3.0, 3.0]), [0.0, 50.0, 150.0])
+    left, _ = corridor_bounds(_edge(xs, [-3.0, -3.0]), _edge(xs, [3.0, 3.0]), [0.0, 50.0, 150.0])
     self.assertTrue(np.isnan(left[0]))
     self.assertTrue(np.isfinite(left[1]))
     self.assertTrue(np.isnan(left[2]))

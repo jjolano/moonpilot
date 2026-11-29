@@ -115,7 +115,7 @@ def path_in_corridor(path_x, path_y, edge_a, edge_b, margin=MOONPILOT_CORRIDOR_M
 
 
 def corridor_width(edge_a, edge_b, sample_x):
-  """Free width (right − left) at each `sample_x`, NaN where unknown or crossed."""
+  """Free width (right - left) at each `sample_x`, NaN where unknown or crossed."""
   left, right = corridor_bounds(edge_a, edge_b, sample_x)
   width = right - left
   return np.where(np.isfinite(width) & (width >= 0.0), width, np.nan)

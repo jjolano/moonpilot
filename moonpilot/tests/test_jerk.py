@@ -1,5 +1,6 @@
 import math
 import unittest
+from itertools import pairwise
 
 from openpilot.common.realtime import DT_MDL
 
@@ -157,7 +158,7 @@ class TestPositiveRamp(unittest.TestCase):
     # monotone through the blend, and the launch band owns the whole standstill
     asks = [positive_ramp([state(5.0, 0.5)], v) for v in (0.0, 1.0, 2.5, 4.0, 5.0, 10.0)]
     self.assertGreater(asks[0], asks[-1])
-    self.assertTrue(all(later <= earlier + 1e-12 for earlier, later in zip(asks, asks[1:], strict=False)))
+    self.assertTrue(all(later <= earlier + 1e-12 for earlier, later in pairwise(asks)))
 
 
 if __name__ == "__main__":

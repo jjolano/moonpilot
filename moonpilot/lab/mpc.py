@@ -83,6 +83,7 @@ def _route_job(job):
         messages[kind] = messaging.log_from_bytes(blob[start:start + size].tobytes())
       cs = messages["carState"].carState
       radar = messages["radarState"].radarState
+      model = messages["modelV2"].modelV2 if cp.openpilotLongitudinalControl else None
       personality = messages["selfdriveState"].selfdriveState.personality
       for proxy in (fork_proxy, upstream_proxy):
         proxy.statuses.clear()
@@ -91,7 +92,7 @@ def _route_job(job):
       for mpc in (fork, upstream):
         mpc.set_weights(prev_accel_constraint=not cs.standstill, personality=personality)
         mpc.set_cur_state(cs.vEgo, cs.aEgo)
-        mpc.update(radar, personality=personality)
+        mpc.update(model, radar, personality=personality)
 
       fs, us = fork_proxy.statuses, upstream_proxy.statuses
       counters["fork"].update(code for code in fs if code != 0)

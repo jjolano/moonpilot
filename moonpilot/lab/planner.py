@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import contextmanager
 from unittest import mock
 from functools import partial
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -298,7 +299,7 @@ def _events(args):
   for result in engaged_replays(args):
     duration = result.mask.sum() * DT_MDL
     press_episodes = runs(result.mask & (result.replayed < -0.4))
-    represses = sum(start.start - previous.stop <= 2 * round(1 / DT_MDL) for previous, start in zip(press_episodes, press_episodes[1:], strict=False))
+    represses = sum(start.start - previous.stop <= 2 * round(1 / DT_MDL) for previous, start in pairwise(press_episodes))
     per_minute = len(press_episodes) / max(duration, 1) * 60
     print(
       f"{result.route}: commit {result.commit}, engaged {duration:.1f} s; presses {len(press_episodes)} ({per_minute:.2f}/min),",
@@ -342,9 +343,9 @@ def _lamps(args):
     mask = result.active & (d["v_ego"] > 5.0)
     duration = mask.sum() * DT_MDL
     press = runs(mask & (result.replayed < -0.4))
-    reps = sum(a.start - b.stop <= round(2 / DT_MDL) for b, a in zip(press, press[1:], strict=False))
+    reps = sum(a.start - b.stop <= round(2 / DT_MDL) for b, a in pairwise(press))
     lit = runs(mask & held)
-    relights = sum(a.start - b.stop <= round(2 / DT_MDL) for b, a in zip(lit, lit[1:], strict=False))
+    relights = sum(a.start - b.stop <= round(2 / DT_MDL) for b, a in pairwise(lit))
     print(f"{result.route}: commit {result.commit}, engaged>5 {duration:.1f} s; brake-lamp episodes {len(lit)} ({len(lit) / max(duration, 1) * 60:.2f}/min),"
           + f" re-lights within 2 s {relights} ({relights / max(duration, 1) * 60:.2f}/min), lit {100 * held[mask].mean():.0f}% of frames")
     print(f"  planner presses {len(press)} ({len(press) / max(duration, 1) * 60:.2f}/min), re-presses within 2 s {reps}"
@@ -782,7 +783,7 @@ def _pooled_manual(routes, root):
 
 
 def _bin_rows(d, mask, need, bins):
-  for lo, hi in zip(bins[:-1], bins[1:], strict=True):
+  for lo, hi in pairwise(bins):
     m = mask & (need >= lo) & (need < hi)
     if m.any():
       print(f"    [{lo:5.2f}, {hi:5.2f})  {m.sum():6d}  gas {d['gas'][m].mean() * 100:3.0f}%  brake {d['brake'][m].mean() * 100:3.0f}%  "
@@ -1213,7 +1214,7 @@ def _fly_logged_lead(job, plant=(HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S), engine_coast=
   v_cruise_kph = extra[0] if extra else v_log[0] * CV.MS_TO_KPH
   model = extra[1] if len(extra) > 1 else np.zeros(len(v_log))
   s_ego = [0.0]
-  for v0, v1 in zip(v_log[:-1], v_log[1:], strict=True):
+  for v0, v1 in pairwise(v_log):
     s_ego.append(_advance(s_ego[-1], v0, v1))
   s_lead = np.asarray(s_ego) + gap_log
   planner, plant = make_planner(engine_coast, calibration, car=ToyotaCar.TOYOTA_RAV4_TSS2), _LaggedPlant(*plant, gain=gain)
@@ -1503,7 +1504,7 @@ def _stop_cues(args):
     starts = np.flatnonzero((track >= 0) & ~same)
     for r in runs(track >= 0):
       bounds = [r.start, *(p for p in starts if r.start < p < r.stop), r.stop]  # a new track id, or a vLead jump, starts a new lead
-      for s, e in zip(bounds[:-1], bounds[1:], strict=True):
+      for s, e in pairwise(bounds):
         for b in runs(a_slow[s:e] < args.threshold):
           if b.start < settle:
             continue

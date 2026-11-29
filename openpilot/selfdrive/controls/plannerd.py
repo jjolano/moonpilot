@@ -10,7 +10,7 @@ import openpilot.cereal.messaging as messaging
 
 
 def main():
-  config_realtime_process(5, Priority.CTRL_LOW)
+  config_realtime_process(6, Priority.CTRL_LOW)
 
   cloudlog.info("plannerd is waiting for CarParams")
   params = Params()
@@ -20,8 +20,8 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = moonpilot_longitudinal_planner(CP) or LongitudinalPlanner(CP)  # moonpilot seam, see AGENTS.md
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance'])
-  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState',
-                           'vehicleParameters', 'moonpilotState'],  # moonpilot seam, see AGENTS.md
+  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
+                           'moonpilotState'],  # moonpilot seam, see AGENTS.md
                            ignore_alive=['moonpilotState'], ignore_valid=['moonpilotState'],  # a dead leadd must not fail the plan; see AGENTS.md
                            poll='modelV2')
 

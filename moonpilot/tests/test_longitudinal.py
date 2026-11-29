@@ -224,7 +224,7 @@ class TestPolicyFunctions(unittest.TestCase):
     for gap0 in (75.0, 80.0):
       s = fly(12.0, 43.2, gap0, 0.0, lambda t: 0.0, 30.0)
       tail = [a for v, a in zip(s["v"], s["cmd"], strict=True) if 0.3 < v < 4.0]
-      self.assertLess(max(earlier - later for earlier, later in zip(tail, tail[1:], strict=False)), 0.02)
+      self.assertLess(max(earlier - later for earlier, later in itertools.pairwise(tail)), 0.02)
 
   def test_an_oversized_gap_never_accelerates_at_or_above_set_speed(self):
     """A larger gap may remain; recovering it never buys acceleration beyond the set speed."""
@@ -257,7 +257,7 @@ class TestPolicyFunctions(unittest.TestCase):
     of this sweep."""
     lead = make_lead(50.0, 10.0, a_lead=-4.0, a_lead_tau=0.0)
     travel = [lead_state_at(lead, float(t), 0.0, -4.0, 0.0)[0] - 50.0 for t in np.arange(0.05, 5.0, 0.05)]
-    self.assertTrue(all(later >= earlier - 1e-9 for earlier, later in zip(travel, travel[1:], strict=False)))
+    self.assertTrue(all(later >= earlier - 1e-9 for earlier, later in itertools.pairwise(travel)))
     self.assertAlmostEqual(travel[-1], 10.0**2 / (2 * 4.0), delta=1e-6)
     self.assertAlmostEqual(lead_state_at(lead, 1.0, 0.0, -4.0, 0.0)[1], 6.0, delta=1e-6)
     self.assertEqual(lead_state_at(lead, 5.0, 0.0, -4.0, 0.0)[1], 0.0)
@@ -417,7 +417,7 @@ class TestLeadLaw(unittest.TestCase):
   def _max_step(fn, lo, hi, n):
     """The largest step of `fn` over `n` evenly spaced samples in `[lo, hi]`."""
     ys = [fn(lo + (hi - lo) * i / (n - 1)) for i in range(n)]
-    return max(abs(later - earlier) for earlier, later in zip(ys, ys[1:], strict=False))
+    return max(abs(later - earlier) for earlier, later in itertools.pairwise(ys))
 
   def _assert_continuous(self, fn, lo, hi, msg):
     """A continuous law's largest step halves when the sampling does. A jump does not: it stays the jump's size."""
@@ -976,7 +976,7 @@ class TestPlanner(unittest.TestCase):
   def test_a_stop_behind_a_stopped_lead_eases_in(self):
     s = fly(12.0, 43.2, 70.0, 0.0, lambda t: 0.0, 30.0)
     tail = [a for v, a in zip(s["v"], s["cmd"], strict=True) if 0.3 < v < 4.0]
-    self.assertLess(max(earlier - later for earlier, later in zip(tail, tail[1:], strict=False)), 0.02)
+    self.assertLess(max(earlier - later for earlier, later in itertools.pairwise(tail)), 0.02)
     # A soft rest target, not a requirement to recover the last few centimeters by braking harder. The
     # gentle onset of the shallow arrival ask leaves it a meter and a half short of the rest anchor.
     self.assertTrue(MIN_REST_GAP < s["end_gap"] < MOONPILOT_STOP_DISTANCE)
@@ -1328,12 +1328,12 @@ class TestPlanner(unittest.TestCase):
     leaving = [planner.time_gap(inputs(lead=lead, moonpilot_leads=[out_of_path])) for _ in range(100)]
     self.assertGreater(leaving[0], target)
     self.assertAlmostEqual(leaving[-1], target, delta=1e-9)
-    self.assertLessEqual(max(a - b for a, b in zip(leaving, leaving[1:], strict=False)), MOONPILOT_T_FOLLOW_SLEW_DOWN * DT_MDL + 1e-9)
+    self.assertLessEqual(max(a - b for a, b in itertools.pairwise(leaving)), MOONPILOT_T_FOLLOW_SLEW_DOWN * DT_MDL + 1e-9)
 
     returning = [planner.time_gap(inputs(lead=lead, moonpilot_leads=[in_path])) for _ in range(100)]
     self.assertLess(returning[0], base)
     self.assertAlmostEqual(returning[-1], base, delta=1e-9)
-    self.assertLessEqual(max(b - a for a, b in zip(returning, returning[1:], strict=False)), MOONPILOT_T_FOLLOW_SLEW_UP * DT_MDL + 1e-9)
+    self.assertLessEqual(max(b - a for a, b in itertools.pairwise(returning)), MOONPILOT_T_FOLLOW_SLEW_UP * DT_MDL + 1e-9)
 
     self.assertAlmostEqual(planner.time_gap(inputs(moonpilot_leads=[in_path])), base, delta=1e-9)
 

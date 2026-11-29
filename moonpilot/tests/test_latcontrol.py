@@ -1,5 +1,6 @@
 import math
 import unittest
+from itertools import pairwise
 
 import numpy as np
 
@@ -13,6 +14,7 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.cereal import log
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 
 from moonpilot.latcontrol import (
   MOONPILOT_FRICTION_ANGLE_SPEEDS,
@@ -208,6 +210,8 @@ class TestMoonpilotLatControlTorque(unittest.TestCase):
     CP = interfaces[TOYOTA.TOYOTA_RAV4].get_non_essential_params(TOYOTA.TOYOTA_RAV4).as_reader()
     CI = interfaces[TOYOTA.TOYOTA_RAV4](CP)
     self.assertIsNone(moonpilot_latcontrol(CP, CI, DT_CTRL, params(on=False)))
+    # controlsd hands torqued's live fit only to a LatControlTorque (`isinstance` gate in Controls.state_control)
+    self.assertIsInstance(moonpilot_latcontrol(CP, CI, DT_CTRL, params(on=True)), LatControlTorque)
 
     def build(key, index):
       lac = moonpilot_latcontrol(CP, CI, DT_CTRL, params(True, {key: index}))
@@ -285,7 +289,7 @@ class TestMoonpilotLatControlTorque(unittest.TestCase):
       _run(lac, VM, CS, params, 1, desired_curvature=LINEAR_REQUEST, torques=torques)
 
     flips = sum(
-      1 for a, b in zip(torques, torques[1:], strict=False)
+      1 for a, b in pairwise(torques)
       if abs(a) > 1e-4 and abs(b) > 1e-4 and (a > 0) != (b > 0)
     )
     # Unfiltered, each 2-frame half-cycle of ±1.5° at 25 m/s is a multi-m/s² measurement step
@@ -311,8 +315,8 @@ class TestTorqueHysteresis(unittest.TestCase):
     self.assertLessEqual(max(abs(x - y) for x, y in zip(a, b, strict=True)), self.H + 1e-9)
 
     def reversals(xs):
-      d = [y - x for x, y in zip(xs, xs[1:], strict=False) if abs(y - x) > 1e-9]
-      return sum((p > 0) != (q > 0) for p, q in zip(d, d[1:], strict=False))
+      d = [y - x for x, y in pairwise(xs) if abs(y - x) > 1e-9]
+      return sum((p > 0) != (q > 0) for p, q in pairwise(d))
     self.assertGreater(reversals(a), 20)  # the plain controller does chatter on this input
     self.assertLess(reversals(b), reversals(a) / 2)
 
@@ -379,7 +383,7 @@ class TestFrictionRamp(unittest.TestCase):
   def test_the_rise_is_bounded_and_the_fall_is_not(self):
     lac, VM, _ = _controller(friction_rise=MOONPILOT_FRICTION_RISE)
     rising = self._states(lac, VM, 60, 0.5 / 15.0**2)
-    deltas = [abs(b - a) for a, b in zip(rising, rising[1:], strict=False)]
+    deltas = [abs(b - a) for a, b in pairwise(rising)]
     self.assertGreater(abs(rising[-1]), 0.0)
     self.assertTrue(all(delta <= MOONPILOT_FRICTION_RISE * DT_CTRL + 1e-12 for delta in deltas))
     self.assertAlmostEqual(rising[-1], rising[0] + 59 * MOONPILOT_FRICTION_RISE * DT_CTRL, delta=1e-9)

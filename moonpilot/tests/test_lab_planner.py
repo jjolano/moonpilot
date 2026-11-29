@@ -147,7 +147,7 @@ class TestLaunchWindow(unittest.TestCase):
     for kind in ("track", "route"):
       with self.subTest(kind=kind):
         (row,) = _launch(break_at_s=2.5, break_kind=kind)
-        _, _, _, release, _, moving, ego_a, _, _ = row
+        _, _, _, release, _, _, ego_a, _, _ = row
         self.assertAlmostEqual(release, 1.0 - self.ONSET, delta=DT_MDL)  # inside the window
         self.assertTrue(math.isnan(ego_a))  # its 2 s would cross the break
         (row,) = _launch(release_s=None, break_at_s=3.0, break_kind=kind)

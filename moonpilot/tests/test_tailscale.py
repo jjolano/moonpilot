@@ -234,7 +234,7 @@ class TestStateMigration(unittest.TestCase):
 
   def test_legacy_state_is_copied_before_it_is_removed(self):
     with tempfile.TemporaryDirectory() as tmp:
-      data_root, persist_parent, persist_root = self._roots(tmp)
+      data_root, _, persist_root = self._roots(tmp)
       legacy = data_root / "tailscale" / "tailscaled.state"
       payload = b"node identity and login session"
       legacy.write_bytes(payload)

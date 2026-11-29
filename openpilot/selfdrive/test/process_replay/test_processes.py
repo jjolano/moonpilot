@@ -196,8 +196,8 @@ if __name__ == "__main__":
         if cfg.proc_name not in tested_procs:
           continue
 
-        # to speed things up, we only test all segments on card
-        if cfg.proc_name not in ('card', 'controlsd', 'lagd') and car_brand not in ('HYUNDAI', 'TOYOTA'):
+        # Limit the other processes to two representative segments.
+        if cfg.proc_name not in ('card', 'controlsd', 'lagd', 'plannerd') and car_brand not in ('HYUNDAI', 'TOYOTA'):
           continue
 
         cur_log_fn = os.path.join(FAKEDATA, f"{segment}_{cfg.proc_name}_{cur_commit}.zst".replace("|", "_"))

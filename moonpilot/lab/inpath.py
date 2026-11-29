@@ -10,7 +10,7 @@ Clock: seconds since the route's first log message, the one the drive reports qu
 """
 import math
 from contextlib import contextmanager
-from itertools import islice
+from itertools import islice, pairwise
 
 import numpy as np
 from openpilot.cereal import messaging
@@ -239,10 +239,10 @@ def _tables(d, mask, label):
   print(f"\n{label}: frames {int(mask.sum())} of {len(mask)}")
   for cname, cmask in _classes(d).items():
     print(f" {cname}, by distance")
-    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+    for lo, hi in pairwise(BINS):
       print(f"  {lo:3.0f}-{hi:3.0f} m  " + _summary(d, mask & cmask & (d["d_rel"] >= lo) & (d["d_rel"] < hi), d["mp_in_path"], d["t_follow"], d["leaving"]))
     print(f" {cname}, by speed")
-    for lo, hi in zip(SPEEDS[:-1], SPEEDS[1:], strict=True):
+    for lo, hi in pairwise(SPEEDS):
       print(f"  {lo:3.0f}-{hi:3.0f} m/s " + _summary(d, mask & cmask & (d["v_ego"] >= lo) & (d["v_ego"] < hi), d["mp_in_path"], d["t_follow"], d["leaving"]))
 
 
@@ -304,7 +304,7 @@ def _causes(d):
   late = w[:, DRIVE_GRID >= 3.0].sum(1)
   dist = d["d_rel"][rows]
   cells = []
-  for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+  for lo, hi in pairwise(BINS):
     m = (dist >= lo) & (dist < hi)
     cells.append(f"{lo:.0f}-{hi:.0f} m {np.mean(late[m]):.3f} / {np.median(d['mystd'][rows[m], 0]):.2f} m")
   print(" weight on the 3-4 s samples, and the first knot's yStd, by distance: " + "; ".join(cells))
@@ -330,7 +330,7 @@ def _causes(d):
   for name, fn in variants.items():
     a, b = fn(y, s, p), fn(ya, sa, pa)
     cells = []
-    for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+    for lo, hi in pairwise(BINS):
       ma, mb = (in_dist >= lo) & (in_dist < hi), (adj_dist >= lo) & (adj_dist < hi)
       cells.append(f"{lo:.0f}-{hi:.0f}: in {_below(a[ma])} adj {_below(b[mb], digits=2)}")
     print(f"  {name:31s} " + " | ".join(cells))
@@ -361,7 +361,7 @@ def _fix(d):
     print(f" {cname}: latched fraction, mean t_follow/base")
     for label, (tf, leaving) in results.items():
       cells = []
-      for lo, hi in zip(BINS[:-1], BINS[1:], strict=True):
+      for lo, hi in pairwise(BINS):
         m = d["valid"] & cmask & (d["d_rel"] >= lo) & (d["d_rel"] < hi)
         ratio = np.mean(tf[m] / d["base"][m])
         cells.append(f"{lo:.0f}-{hi:.0f}: {np.mean(leaving[m]):.3f} {ratio:.3f}" if m.sum() > 20 else f"{lo:.0f}-{hi:.0f}: n={int(m.sum())}")

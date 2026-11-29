@@ -1,4 +1,5 @@
 import unittest
+from itertools import pairwise
 
 import numpy as np
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -294,7 +295,7 @@ class TestLeadAccelEstimator(unittest.TestCase):
     self.assertLess(tau[2][0], -2.0)
     self.assertEqual(tau[2][1], MOONPILOT_LEAD_ACCEL_TAU * 0.9)
     self.assertTrue(all(a_lead_tau < MOONPILOT_LEAD_ACCEL_TAU for _, a_lead_tau in tau[3:]))
-    self.assertTrue(all(later < earlier for (_, earlier), (_, later) in zip(tau[3:], tau[4:], strict=False)))
+    self.assertTrue(all(later < earlier for (_, earlier), (_, later) in pairwise(tau[3:])))
 
     # and a lead that is not braking keeps the long decay, radard's own judgment
     settled = LeadAccelEstimator()
@@ -602,8 +603,10 @@ class TestPlannerSeam(unittest.TestCase):
     planner = LongitudinalPlanner(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC), init_v=20.0)
     planner.params = params(on=toggle_on)
     lead_msg = lead(60.0, 22.0, a_lead_tau=0.3, model_prob=0.9)
-    planner.update(inputs(v_ego=20.0, v_cruise_kph=100.0, lead=lead_msg,
-                           moonpilot_leads=[slot(in_path)]))
+    sm = inputs(v_ego=20.0, v_cruise_kph=100.0, lead=lead_msg, moonpilot_leads=[slot(in_path)])
+    for model_lead in sm["modelV2"].init("leadsV3", len(ModelConstants.LEAD_T_OFFSETS)):
+      model_lead.a = [0.0] * len(LEAD_T)
+    planner.update(sm)
     return float(planner.mpc.params[0, 5])
 
   def test_in_path_lead_uses_the_upstream_factor(self):

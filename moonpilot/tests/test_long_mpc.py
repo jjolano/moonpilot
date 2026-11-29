@@ -18,7 +18,7 @@ def _radar(d_rel, v_lead, present=True):
 def _step(mpc, v, a, radar):
   mpc.set_weights()
   mpc.set_cur_state(v, a)
-  mpc.update(radar)
+  mpc.update(None, radar)
 
 
 class _FailNext:

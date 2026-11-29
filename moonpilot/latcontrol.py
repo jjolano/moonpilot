@@ -22,6 +22,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 
 from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, TORQUE_LATERAL, enabled, value
 
@@ -75,9 +76,11 @@ def friction_scale(VM, v_ego: float) -> float:
   return (VM.calc_curvature(1.0, v, 0.0) * v**2) / (VM.calc_curvature(1.0, hi, 0.0) * hi**2)
 
 
-class MoonpilotLatControlTorque(LatControl):
+# A LatControlTorque so controlsd's `isinstance` gate hands it torqued's live fit; none of that class's own state is
+# used, so its __init__ is skipped and every method controlsd calls is overridden here.
+class MoonpilotLatControlTorque(LatControlTorque):
   def __init__(self, CP, CI, dt, hysteresis: float = 0.0, damping_t: float = 0.0, friction_rise: float = 0.0, low_speed_friction: bool = False):
-    super().__init__(CP, CI, dt)
+    LatControl.__init__(self, CP, CI, dt)  # skip LatControlTorque's own state
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
     self.lateral_accel_from_torque = CI.lateral_accel_from_torque()

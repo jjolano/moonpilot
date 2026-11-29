@@ -5,7 +5,7 @@ position against accepted GPS fixes. The pose feeds the planner's pose-stitched 
 
 Four things that are not obvious:
 
-- **Forward comes from the wheel, not the VO.** Measured scale is 0.99–1.02 either way
+- **Forward comes from the wheel, not the VO.** Measured scale is 0.99 to 1.02 either way
   (`slam-spike.md`), but the wheel is the prior every other consumer already trusts, and the
   VO's job here is lateral slip and yaw rate — what the wheels cannot see. When there is no
   wheel sample at the pose time the VO's forward is used, so a bare replay still integrates.

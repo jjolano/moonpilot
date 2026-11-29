@@ -5,6 +5,7 @@ import functools
 import math
 import struct
 import unittest
+from itertools import pairwise
 from typing import Any
 from unittest import mock
 
@@ -414,7 +415,7 @@ class TestPathSmooth(unittest.TestCase):
     self.assertAlmostEqual(outs[0], self.ALPHA, delta=1e-12)
     # 15 control frames at dt=0.01 is tau: (1 - alpha)^n is exp(-n*dt/tau) exactly.
     self.assertAlmostEqual(outs[-1], 1.0 - math.exp(-1.0), delta=1e-12)
-    self.assertTrue(all(b >= a for a, b in zip(outs, outs[1:], strict=False)))
+    self.assertTrue(all(b >= a for a, b in pairwise(outs)))
 
   def test_a_constant_input_is_reached_and_held(self):
     smooth = PathSmooth(self.TAU)
