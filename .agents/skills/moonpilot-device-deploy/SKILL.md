@@ -56,15 +56,39 @@ no `IsOnroad` param, so a missing or empty value is not evidence of anything:
 ssh moonpilot 'test "$(cat /data/params/d/IsOffroad 2>/dev/null)" = 1' && echo offroad || echo "NOT offroad: stop"
 ```
 
+Then, in this order: fetch, flash AGNOS if it moves, check out, gate, reboot.
+
 ```bash
 SHA=$(git rev-parse HEAD)
-ssh moonpilot "cd /data/openpilot && git fetch origin || exit 1
+ssh moonpilot "cd /data/openpilot && git fetch origin && git cat-file -e $SHA^{commit}" || echo "sha not on the device: push first"
+```
+
+**1. AGNOS, only if it moves** — compare `git show $SHA:launch_env.sh | grep AGNOS_VERSION=` with
+`ssh moonpilot cat /VERSION`:
+
+```bash
+ssh moonpilot "cd /data/openpilot || exit 1
+  git show $SHA:openpilot/common/hardware/comma/agnos.py > /tmp/agnos.py
+  git show $SHA:openpilot/common/hardware/comma/agnos.json > /tmp/agnos.json
+  setsid nohup python3 /tmp/agnos.py /tmp/agnos.json > /tmp/moonpilot-agnos.log 2>&1 < /dev/null &"
+ssh moonpilot 'tail -2 /tmp/moonpilot-agnos.log'   # repeat until `AGNOS ready on slot N`
+```
+
+**2. Check out:**
+
+```bash
+ssh moonpilot "cd /data/openpilot || exit 1
   setsid nohup sh -c 'git reset --hard $SHA && git submodule sync --recursive \
     && git submodule update --init --recursive && rm -f .overlay_init && echo deployed' \
     > /tmp/moonpilot-deploy.log 2>&1 < /dev/null &"
 ssh moonpilot 'tail -2 /tmp/moonpilot-deploy.log'   # repeat until it reads `deployed`
-ssh moonpilot 'sudo reboot'
 ```
+
+**3. Gate, then reboot.** `device-status.sh` (see **Verify**) must show `head` at `$SHA`, `dirty 0`
+and `lfs pointers 0`; check `IsOffroad` again, then `ssh moonpilot 'sudo reboot'`.
+
+Each remote command keeps `cd … || exit 1` on its own line: in `cd … && setsid … &` the `&`
+backgrounds the whole list, the subshell holds the session's output, and ssh waits for it.
 
 Run the checkout detached, never inside the ssh session. `reset --hard` downloads every changed LFS
 object through `.git/lfs.py` while it writes the tree and moves `HEAD` last; an upstream model is
@@ -77,11 +101,18 @@ whole download either way, so the car stays parked until the reboot.
 
 `deployed` does not mean the models arrived. When a download fails, `lfs.py` leaves the pointer in
 the file, prints `leaving the pointer`, and exits 0, and `git status` reads clean over it — the
-restore after `000004ec` did exactly that to the 767 MB driving model on a DNS drop. Gate on
-`device-status.sh`'s `lfs pointers 0`; anything else is `python3 .git/lfs.py pull` in
-`/data/openpilot`, detached the same way.
+restore after `000004ec` did exactly that to the 767 MB driving model on a DNS drop. Hence the
+`lfs pointers 0` gate; anything else is `python3 .git/lfs.py pull` in `/data/openpilot`, detached
+the same way.
 
-The block above is `op_switch` (`tools/op.sh:373-402`) minus the branch checkout and the `clean -df`, which
+Step 1 reads the `common/` manifest: `openpilot/system/hardware/comma/agnos.json` is a symlink, and
+`git show` on it prints the link target. An empty `$SHA` is the other trap — `git show :path` reads
+the device's index, the old tree's manifest, and flashes the AGNOS it already runs. With no flag,
+`agnos.py` only writes the inactive slot and marks it unbootable (`agnos.py:226-252`); boot's
+`--verify` is what swaps it in, so an abandoned deploy leaves the running AGNOS alone. The
+20.5 → 20.6 flash on `69ceaf1be` went this way and booted with no touch.
+
+Step 2 is `op_switch` (`tools/op.sh:373-402`) minus the branch checkout and the `clean -df`, which
 would delete `/data/openpilot` scratch you may still want. Three boot-time facts make it work:
 
 - `.overlay_init` absent means the launcher skips overlay-update activation
@@ -91,26 +122,10 @@ would delete `/data/openpilot` scratch you may still want. Three boot-time facts
   makes first (`launch_chffrplus.sh:81-85`).
 - If the tree's `launch_env.sh` `AGNOS_VERSION` differs from `/VERSION`, launch runs
   `agnos.py --verify` (`launch_chffrplus.sh:16-24`). A spare slot that already holds that AGNOS is
-  swapped in and rebooted with no interaction. Otherwise launch loops the on-screen updater, which
-  waits on its **Install** button (`openpilot/system/ui/tici_updater.py:39,50`), and since the
-  manager has not started, neither has `tailscaled`: the car is off the tailnet until someone taps.
-
-So when the AGNOS version moves, flash the spare slot before the checkout block:
-
-```bash
-git show $SHA:launch_env.sh | grep 'AGNOS_VERSION='; ssh moonpilot cat /VERSION   # differ? then:
-ssh moonpilot "cd /data/openpilot && git fetch origin || exit 1
-  git show $SHA:openpilot/common/hardware/comma/agnos.py > /tmp/agnos.py
-  git show $SHA:openpilot/common/hardware/comma/agnos.json > /tmp/agnos.json
-  setsid nohup python3 /tmp/agnos.py /tmp/agnos.json > /tmp/moonpilot-agnos.log 2>&1 < /dev/null &"
-ssh moonpilot 'tail -2 /tmp/moonpilot-agnos.log'   # repeat until `AGNOS ready on slot N`
-```
-
-Read the `common/` manifest: `openpilot/system/hardware/comma/agnos.json` is a symlink, and
-`git show` on it prints the link target. With no flag, `agnos.py` only writes the inactive slot and
-marks it unbootable (`agnos.py:226-252`); boot's `--verify` is what swaps it in, so an abandoned
-deploy leaves the running AGNOS alone. The 20.5 → 20.6 flash on `69ceaf1be` went this way and
-booted with no touch.
+  swapped in and rebooted with no interaction — step 1's job. Otherwise launch loops the on-screen
+  updater, which waits on its **Install** button (`openpilot/system/ui/tici_updater.py:39,50`), and
+  since the manager has not started, neither has `tailscaled`: the car is off the tailnet until
+  someone taps.
 
 ## Replace the checkout (other fork, or wedged tree)
 
