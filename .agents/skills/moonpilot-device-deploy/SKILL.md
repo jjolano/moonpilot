@@ -85,13 +85,32 @@ The block above is `op_switch` (`tools/op.sh:373-402`) minus the branch checkout
 would delete `/data/openpilot` scratch you may still want. Three boot-time facts make it work:
 
 - `.overlay_init` absent means the launcher skips overlay-update activation
-  (`launch_chffrplus.sh:46`), so the updater cannot swap a staged tree over a hand-deployed one.
-- `prebuilt` absent means the launcher runs `build.py` itself (`launch_chffrplus.sh:93`). Let it.
+  (`launch_chffrplus.sh:48`), so the updater cannot swap a staged tree over a hand-deployed one.
+- `prebuilt` absent means the launcher runs `build.py` itself (`launch_chffrplus.sh:97`). Let it.
   A hand-run `build.py` dies `No module named 'opendbc'` without the package symlinks the launcher
-  makes first (`launch_chffrplus.sh:77-81`).
-- If the tree's `launch_env.sh` `AGNOS_VERSION` differs from `/VERSION`, launch flashes AGNOS and
-  reboots (`launch_chffrplus.sh:20-30`) — several minutes and more than one reboot before the UI
-  comes back. Not a hang.
+  makes first (`launch_chffrplus.sh:81-85`).
+- If the tree's `launch_env.sh` `AGNOS_VERSION` differs from `/VERSION`, launch runs
+  `agnos.py --verify` (`launch_chffrplus.sh:16-24`). A spare slot that already holds that AGNOS is
+  swapped in and rebooted with no interaction. Otherwise launch loops the on-screen updater, which
+  waits on its **Install** button (`openpilot/system/ui/tici_updater.py:39,50`), and since the
+  manager has not started, neither has `tailscaled`: the car is off the tailnet until someone taps.
+
+So when the AGNOS version moves, flash the spare slot before the checkout block:
+
+```bash
+git show $SHA:launch_env.sh | grep 'AGNOS_VERSION='; ssh moonpilot cat /VERSION   # differ? then:
+ssh moonpilot "cd /data/openpilot && git fetch origin || exit 1
+  git show $SHA:openpilot/common/hardware/comma/agnos.py > /tmp/agnos.py
+  git show $SHA:openpilot/common/hardware/comma/agnos.json > /tmp/agnos.json
+  setsid nohup python3 /tmp/agnos.py /tmp/agnos.json > /tmp/moonpilot-agnos.log 2>&1 < /dev/null &"
+ssh moonpilot 'tail -2 /tmp/moonpilot-agnos.log'   # repeat until `AGNOS ready on slot N`
+```
+
+Read the `common/` manifest: `openpilot/system/hardware/comma/agnos.json` is a symlink, and
+`git show` on it prints the link target. With no flag, `agnos.py` only writes the inactive slot and
+marks it unbootable (`agnos.py:226-252`); boot's `--verify` is what swaps it in, so an abandoned
+deploy leaves the running AGNOS alone. The 20.5 → 20.6 flash on `69ceaf1be` went this way and
+booted with no touch.
 
 ## Replace the checkout (other fork, or wedged tree)
 
