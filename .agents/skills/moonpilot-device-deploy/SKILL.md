@@ -58,12 +58,30 @@ ssh moonpilot 'test "$(cat /data/params/d/IsOffroad 2>/dev/null)" = 1' && echo o
 
 ```bash
 SHA=$(git rev-parse HEAD)
-ssh moonpilot "cd /data/openpilot && git fetch origin && git reset --hard $SHA \
-  && git submodule sync --recursive && git submodule update --init --recursive && rm -f .overlay_init"
+ssh moonpilot "cd /data/openpilot && git fetch origin || exit 1
+  setsid nohup sh -c 'git reset --hard $SHA && git submodule sync --recursive \
+    && git submodule update --init --recursive && rm -f .overlay_init && echo deployed' \
+    > /tmp/moonpilot-deploy.log 2>&1 < /dev/null &"
+ssh moonpilot 'tail -2 /tmp/moonpilot-deploy.log'   # repeat until it reads `deployed`
 ssh moonpilot 'sudo reboot'
 ```
 
-That is `op_switch` (`tools/op.sh:373-402`) minus the branch checkout and the `clean -df`, which
+Run the checkout detached, never inside the ssh session. `reset --hard` downloads every changed LFS
+object through `.git/lfs.py` while it writes the tree and moves `HEAD` last; an upstream model is
+hundreds of MB over the car's link, and a session that drops mid-download kills git with `HEAD` still
+old and the working tree half new. The manager runs that mix on the next drive: on route `000004ec`
+`modeld`, `controlsd`, `plannerd` and `soundd` died on start and the car showed *LKAS Fault*. The
+state reads as an unchanged `HEAD` with `git status --porcelain --untracked-files=no` non-empty;
+`git reset --hard HEAD`, detached the same way, puts the old tree back. The tree is mixed for the
+whole download either way, so the car stays parked until the reboot.
+
+`deployed` does not mean the models arrived. When a download fails, `lfs.py` leaves the pointer in
+the file, prints `leaving the pointer`, and exits 0, and `git status` reads clean over it — the
+restore after `000004ec` did exactly that to the 767 MB driving model on a DNS drop. Gate on
+`device-status.sh`'s `lfs pointers 0`; anything else is `python3 .git/lfs.py pull` in
+`/data/openpilot`, detached the same way.
+
+The block above is `op_switch` (`tools/op.sh:373-402`) minus the branch checkout and the `clean -df`, which
 would delete `/data/openpilot` scratch you may still want. Three boot-time facts make it work:
 
 - `.overlay_init` absent means the launcher skips overlay-update activation
@@ -94,7 +112,7 @@ checkout plus its build is 2.4 G today against 8.9 G free on `/data` (89 G total
 bash .agents/skills/moonpilot-device-deploy/scripts/device-status.sh [ssh-target]
 ```
 
-Pass: `head` is the sha you deployed, tracking `origin/master`, `dirty 0`; every submodule at its
+Pass: `head` is the sha you deployed, tracking `origin/master`, `dirty 0`, `lfs pointers 0`; every submodule at its
 recorded pin with 0 dirty files; `agnos` equal to what `launch_env` wants; the process block present
 at all (it needs a live `managerState`, so it proves the manager is up) with `ui` in the running
 list. Read that block carefully: manager fills `running` and `shouldBeRunning` only for a process it

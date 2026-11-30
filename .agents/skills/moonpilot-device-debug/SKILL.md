@@ -110,7 +110,7 @@ A fork build reports `DEV-<short-sha>-DEBUG`, the sha being panda's own HEAD whe
 built. A sha that is not the superproject's pin means the board is running someone else's safety
 layer: `controls_allowed_lateral` is never set, so `controlsAllowedLateral` stays false and
 half-engagement is inert no matter what the params say. (The status script's `built fw` line reads
-`panda/board/obj/gitversion.h` - what was *built*; this reads what is *flashed*.)
+`panda/board/obj/panda_h7.bin.signed`'s embedded version - what was *built*; this reads what is *flashed*.)
 
 **Offroad only.** `Panda()` is not a read: its `connect()` disables heartbeat checks, resets CAN
 communications and rewrites every bus's speed (`panda/python/__init__.py:235-249`). Onroad, read the

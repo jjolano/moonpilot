@@ -17,13 +17,14 @@ cd "$OP" || exit 1
 echo "head         $(git rev-parse HEAD)"
 echo "tracking     $(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || echo '(none)') -> $(git rev-parse '@{u}' 2>/dev/null || echo -)"
 echo "dirty        $(git status --porcelain | wc -l) file(s)"
+echo "lfs pointers $(python3 .git/lfs.py ls-files | while read -r _ p; do head -c 41 "$p" 2>/dev/null | grep -q '^version https://git-lfs' && echo "$p"; done | wc -l) file(s) not materialized"
 echo "overlay_init $([ -e .overlay_init ] && echo present || echo absent)   prebuilt $([ -e prebuilt ] && echo present || echo absent)"
 git submodule status --recursive | sed 's/^/  /'
 echo "  -- dirty files per submodule"
 git submodule foreach --recursive --quiet 'echo "  $displaypath $(git status --porcelain | wc -l)"'
 
 echo "== panda"
-sed -n 's/.*gitversion\[[0-9]*\] = "\(.*\)".*/built fw     \1/p' "$OP/panda/board/obj/gitversion.h" 2>/dev/null || echo "built fw     (not built)"
+echo "built fw     $(strings -n 8 "$OP/panda/board/obj/panda_h7.bin.signed" 2>/dev/null | grep -m1 -E '^DEV-' || echo '(not built)')"
 
 echo "== params"
 for f in "$P"/Moonpilot*; do
