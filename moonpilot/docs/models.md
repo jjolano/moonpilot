@@ -30,8 +30,12 @@ Notes on behavior and catalog evidence.
   `qualification: consumer_owned` remain catalog findings, not compatibility claims.
 - **The worker publishes job progress and panels format it.** See `modelsd.py` for worker behavior and
   `modelview.py` for progress text and elapsed-time rendering.
-- **Store limits:** 300 MB per artifact, 8 GB for the store under `data_dir("models")`, and 2 GB of
-  free space left alone. Package/interface verification is implemented in `modelcatalog.py`; the
+- **Store limits:** 300 MB per member artifact (the package total only counts against the 8 GB store
+  under `data_dir("models")` and the 2 GB of free space left alone). The decode uses the build's own
+  smoothing constants for `plan` and `lateral-accel` as well as `curvature-100`. The split compile
+  samples a feature queue of `frame_skip * (T - 1) + 1` slots, so the newest sampled feature is the
+  current frame's. Tinygrad's device flags are set before `modelbuild` imports it. Package/interface
+  verification is implemented in `modelcatalog.py`; the
   boot commit and runtime verification are in `models.py` and `modelruntime.py`.
 - **The names and the groups are the catalog's, and the fork names nothing.** openmodels carries a
   model's own display `name`, a `short_name` and a `folder` as reviewed claims from a pinned naming

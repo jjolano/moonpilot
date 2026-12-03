@@ -5,10 +5,10 @@ from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.lab import DEFAULT_ROOT, cached, expand
 from moonpilot.pose import PoseTracker, latlon_to_enu, push_odometry_sample
-from moonpilot.slam import PriorChannel, RotatingPoseWindow, device_from_calib, odometry_sample, slam_node
+from moonpilot.slam import PriorChannel, RotatingPoseWindow, odometry_sample, slam_node
 from moonpilot.lab.routes import add_routes_arg
 
-EXTRACT_VERSION = 2
+EXTRACT_VERSION = 4  # calibrated-frame odometry, matching model outputs and vehicle priors
 
 
 class ReplaySM:
@@ -56,14 +56,14 @@ def _build(segs: list[str]) -> dict[str, np.ndarray]:
     if service == "carControl":
       latest_long_active = bool(msg.carControl.longActive)
       continue
-    if service not in ("carState", "cameraOdometry", "extrinsicsCalibration", *gps_services, "liveLocationKalman"):
+    if service not in ("carState", "cameraOdometry", *gps_services, "liveLocationKalman"):
       continue
     if service == "carState":
       latest_a_ego = float(msg.carState.aEgo)
       prior.push(t, float(msg.carState.vEgo))
     if service == "cameraOdometry":
       lags.append(t - float(msg.cameraOdometry.timestampEof) * 1e-9)
-    if service in ("carState", "cameraOdometry", "extrinsicsCalibration", *gps_services):
+    if service in ("carState", "cameraOdometry", *gps_services):
       sm.data[service] = getattr(msg, service)
       sm.valid[service] = bool(getattr(msg, "valid", True))
       sm.logMonoTime[service] = msg.logMonoTime
@@ -96,9 +96,7 @@ def _build(segs: list[str]) -> dict[str, np.ndarray]:
         truth.append((t, x, y, np.nan))
       continue
     if service == "cameraOdometry":
-      calibration = sm.data.get("extrinsicsCalibration")
-      rotation = None if calibration is None else device_from_calib(calibration.rpyCalib, sm.valid["extrinsicsCalibration"])
-      sample = odometry_sample(sm["cameraOdometry"], prior, rotation, sm.valid["cameraOdometry"])
+      sample = odometry_sample(sm["cameraOdometry"], prior, valid=sm.valid["cameraOdometry"])
       if sample is not None:
         push_odometry_sample(tracker, sample)
       if tracker.has_origin:

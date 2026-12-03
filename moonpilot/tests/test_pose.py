@@ -3,6 +3,8 @@
 import math
 import unittest
 
+import numpy as np
+
 from moonpilot.pose import (
   MOONPILOT_POSE_GATE_RADIUS,
   MOONPILOT_POSE_GPS_ALPHA,
@@ -11,8 +13,10 @@ from moonpilot.pose import (
   PoseTracker,
   fill_ego_pose,
   latlon_to_enu,
+  push_odometry_sample,
   read_ego_pose,
 )
+from moonpilot.slam import OdometrySample
 
 class TestPoseTracker(unittest.TestCase):
   def test_fill_ego_pose_is_invalid_until_the_first_fix_rebases(self):
@@ -170,6 +174,18 @@ class TestPoseTracker(unittest.TestCase):
     self.assertLess(fused_err, raw_err)
     # With a 1 Hz gate the residual is small, not merely "better than terrible".
     self.assertLess(fused_err, 5.0)
+
+  def test_camera_odometry_is_forward_right_down_and_the_pose_is_enu(self):
+    """A right turn (+rot z) heading east lowers the CCW yaw; a rightward slide (+trans y) heading east moves south."""
+    def step(rot_z, trans_y):
+      t = PoseTracker()
+      for time_s in (0.0, 0.1):
+        push_odometry_sample(t, OdometrySample(time_s, 0.0, np.array([0.0, trans_y, 0.0]), np.ones(3), np.array([0.0, 0.0, rot_z])))
+      return t
+
+    self.assertAlmostEqual(step(0.2, 0.0).yaw, -0.02, delta=1e-12)
+    self.assertAlmostEqual(step(0.0, 1.0).y, -0.1, delta=1e-12)
+
 
 
 if __name__ == "__main__":

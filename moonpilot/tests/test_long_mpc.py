@@ -6,7 +6,7 @@ import numpy as np
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS, LongitudinalMpc
-from moonpilot.long_mpc import MOONPILOT_MPC_HOLD_T
+from moonpilot.long_mpc import MOONPILOT_MPC_HOLD_T, MoonpilotSolve
 
 ACADOS_QP_FAILURE = 4
 
@@ -95,6 +95,68 @@ class TestLongMpcSolve(unittest.TestCase):
       mpc.run()
     self.assertLess(mpc.a_solution[1], -0.5)  # the converged plan brakes for it
     np.testing.assert_allclose(first, mpc.a_solution, atol=0.05)
+
+
+class _ScriptedSolver:
+  """acados' solver surface as a script of solve() statuses. A successful solve k writes the plan x_i = [i, 10 + k, k] (so
+  every step differs from the last and the iteration never settles early); a failed one leaves NaN, as a failed QP leaves
+  an unusable iterate."""
+
+  def __init__(self, statuses, n=2):
+    self.statuses, self.solves, self.resets = list(statuses), 0, 0
+    self.x = [np.zeros(3) for _ in range(n + 1)]
+    self.u = [np.zeros(1) for _ in range(n)]
+
+  def solve(self):
+    self.solves += 1
+    status = self.statuses.pop(0) if self.statuses else ACADOS_QP_FAILURE
+    for i in range(len(self.x)):
+      self.x[i] = np.array([i, 10.0 + self.solves, self.solves]) if status == 0 else np.full(3, np.nan)
+    for i in range(len(self.u)):
+      self.u[i] = np.array([float(self.solves)]) if status == 0 else np.full(1, np.nan)
+    return status
+
+  def get(self, i, field):
+    return (self.x if field == 'x' else self.u)[i].copy()
+
+  def set(self, i, field, value):
+    (self.x if field == 'x' else self.u)[i] = np.array(value, dtype=float)
+
+  def get_stats(self, name):
+    return [0.001]
+
+  def reset(self):
+    self.resets += 1
+
+
+class TestRefinementFailure(unittest.TestCase):
+  def _solve(self, statuses):
+    solver = _ScriptedSolver(statuses)
+    held_x, held_u = np.full((3, 3), 7.0), np.full((2, 1), 7.0)  # the previous frame's plan: not what the step reached
+    mpc = MoonpilotSolve(np.array([0.0, 0.05, 0.1]), 0.05)
+    status, _ = mpc(solver, np.zeros(3), held_x, held_u)
+    return mpc, solver, status
+
+  def test_a_failed_refinement_keeps_the_last_good_step(self):
+    """RTI step 1 succeeded, step 2 failed, and the retry would fail too: the frame was a failure that held the previous
+    plan (+1.72 m/s^2 against the first step's -1.28 in the probe). It is a success on step 1's plan, with no reset."""
+    mpc, solver, status = self._solve([0, ACADOS_QP_FAILURE])
+    self.assertEqual(status, 0)
+    self.assertEqual((solver.solves, solver.resets, mpc.held), (2, 0, 0))  # no cold retry, no hold
+    for i, x in enumerate(solver.x):
+      np.testing.assert_array_equal(x, [i, 11.0, 1.0])
+    for u in solver.u:
+      np.testing.assert_array_equal(u, [1.0])
+
+  def test_the_last_good_step_is_the_one_before_the_failure(self):
+    mpc, solver, status = self._solve([0, 0, ACADOS_QP_FAILURE])
+    self.assertEqual((status, solver.resets, mpc.held), (0, 0, 0))
+    np.testing.assert_array_equal(solver.x[0], [0, 12.0, 2.0])
+
+  def test_a_first_step_failure_is_still_retried_cold(self):
+    _, solver, status = self._solve([ACADOS_QP_FAILURE, 0, ACADOS_QP_FAILURE])
+    self.assertEqual((status, solver.resets), (0, 1))
+    np.testing.assert_array_equal(solver.x[0], [0, 12.0, 2.0])  # the cold retry's own first step
 
 
 if __name__ == "__main__":

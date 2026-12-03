@@ -17,6 +17,7 @@ from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.curvature import MOONPILOT_RECENTER_FIT_X, MOONPILOT_RECENTER_LAT_ACCEL, lane_bend, recentered
 from moonpilot.lab import DEFAULT_ROOT, cached, expand
+from moonpilot.lagd import applied_lat_delay
 from moonpilot.lab.routes import LURCH_EVENT, add_routes_arg
 
 VERSION = 3  # v3 keeps each frame's capture age and lateralDelay, the horizon the recovery-side guard reads
@@ -75,7 +76,7 @@ def _route(job):
     return route, None, str(e)
   lane = lanes(d)
   # controlsd's horizon at the model's arrival; ceiling: the drive's PathSmooth lead and a marketplace model's smoothing are not added
-  horizon = d["capture_age"] + d["lat_delay"]
+  horizon = d["capture_age"] + np.array([applied_lat_delay(x) for x in d["lat_delay"]])
 
   def replay(lanes_):
     return np.asarray([recentered(r, b, s, cap, h) if c == 0 else r

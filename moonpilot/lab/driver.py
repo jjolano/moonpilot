@@ -14,7 +14,7 @@ from moonpilot.lead import LeadAccelEstimator
 from moonpilot.lab import DEFAULT_ROOT, burst_starts, cached, manual_authority, moving_mean, route_moving_mean, runs
 from moonpilot.lab.routes import add_calibration_arg
 
-VERSION = 3
+VERSION = 4
 
 FIELDS = (
   "t", "manual", "long_active", "v", "a", "gas", "brake", "gas_analog", "brake_analog", "standstill", "cruise",
@@ -63,6 +63,11 @@ def _curvature(orient_rate, seconds, speed):
 def _first_probability(obj, field):
   values = _sequence(obj, field)
   return float(values[0]) if values else math.nan
+
+
+def _ego_line_probs(lines):
+  """(left, right) ego-lane line probabilities: modelV2.laneLineProbs holds outer-left, left, right, outer-right."""
+  return (float(lines[1]), float(lines[2])) if len(lines) > 2 else (math.nan, math.nan)
 
 
 def _build(segs):
@@ -116,7 +121,7 @@ def _build(segs):
             _first_probability(disengage, "gasPressProbs") if disengage is not None else math.nan,
             _number(leads[0], "prob") if leads else math.nan,
             _curvature(orient_rate, 1.0, speed), _curvature(orient_rate, 2.0, speed),
-            float(lines[0]) if len(lines) else math.nan, float(lines[-1]) if len(lines) > 1 else math.nan,
+            *_ego_line_probs(lines),
           )
           rows.append(row)
         except (AttributeError, IndexError, TypeError, ValueError, OverflowError) as error:
@@ -535,7 +540,7 @@ def _follow_stretches(d, calibration, windows_out=None):
   gets each stretch's slice of `d`, job for job."""
   v, gap, v_lead = d["v"], d["gap"], d["v_lead"]
   win, jobs, drv = round(30.0 / DT_MDL), [], []
-  cut = np.r_[True, (np.diff(d["route_id"]) != 0) | (np.abs(np.diff(v_lead)) > 2.5)]
+  cut = np.r_[True, (np.diff(d["route_id"]) != 0) | (np.abs(np.diff(v_lead)) > 2.5) | (np.diff(d["t"]) > 1.5 * DT_MDL)]
   for r in runs((d["manual"] > 0) & (d["lead"] > 0) & (d["lead_radar"] > 0) & (v > 4.0) & ~cut):
     for s0 in range(r.start, r.stop - win + 1, win):
       w = slice(s0, s0 + win)
@@ -553,9 +558,13 @@ def _follow_stretches(d, calibration, windows_out=None):
 def _stretch_rows(flown):
   """`_follow_stretches`' driver columns for flights, then the command's jitter and the brake-band presses."""
   from moonpilot.lab.planner import _hf_sd
-  return np.asarray([(np.percentile(f["a"], 90), np.percentile(f["a"], 99), len(burst_starts(f["a"], dt=DT_MDL)),
-                      np.median(f["gap"] / np.maximum(f["v"], 0.1)), f["gap"].min(),
-                      np.percentile(f["a"], 1), _hf_sd(f["cmd"], np.ones(len(f["cmd"]), dtype=bool)), _presses(f)) for f in flown])
+  rows = []
+  for f in flown:  # the driver rows' 10-frame smoothing, so the columns compare
+    a_s = moving_mean(f["a"], 10)
+    rows.append((np.percentile(a_s, 90), np.percentile(a_s, 99), len(burst_starts(a_s, dt=DT_MDL)),
+                 np.median(f["gap"] / np.maximum(f["v"], 0.1)), f["gap"].min(),
+                 np.percentile(a_s, 1), _hf_sd(f["cmd"], np.ones(len(f["cmd"]), dtype=bool)), _presses(f)))
+  return np.asarray(rows)
 
 
 def _follow_line(name, rows, minutes):

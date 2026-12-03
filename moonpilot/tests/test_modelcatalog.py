@@ -113,6 +113,11 @@ class TestAdmission(CatalogCase):
     self.assertEqual(self.admit(VISION_POLICY_OTHER)["protocol"], modelprotocols.SPLIT_VISION_POLICY.id)
     self.assertEqual(self.admit(VISION_OFF_ON)["protocol"], modelprotocols.SPLIT_VISION_OFF_ON.id)
 
+  def test_artifact_bytes_reports_the_total_and_the_largest_member(self):
+    sizes = [int(member["artifact"]["size"]) for member in self.catalog.resolve(VISION_OFF_ON).data["members"].values()]
+    self.assertGreater(len(sizes), 1)
+    self.assertEqual(modelcatalog.artifact_bytes(self.catalog, VISION_OFF_ON), (sum(sizes), max(sizes)))
+
   def test_the_driver_monitoring_generations_admit_with_and_without_the_sleep_heads(self):
     self.assertEqual(self.admit(DM_WITH_SLEEP)["protocol"], modelprotocols.DMONITORING.id)
     self.assertEqual(self.admit(DM_WITHOUT_SLEEP)["protocol"], modelprotocols.DMONITORING.id)

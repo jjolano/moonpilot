@@ -1,6 +1,6 @@
 """Corridor free-space strip from the model's road edges (Phase 2 of true SLAM).
 
-`modelV2.roadEdges`: two polylines on `ModelConstants.X_IDXS` (0…192 m), device frame,
+`modelV2.roadEdges`: two polylines on `ModelConstants.X_IDXS` (0…192 m), calibrated frame,
 y right-positive (`moonpilot/lead.py` negates that on the way to radar's left-positive).
 This module answers one question at each sample along the ego path: how much free lateral
 space is there, and is the path inside it. The geometry helpers are pure numpy — no
@@ -26,8 +26,12 @@ from collections import deque
 
 import numpy as np
 from openpilot.cereal import log
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from moonpilot.features import PATH_OUTSIDE, enabled
 from moonpilot.curve import MOONPILOT_CURVE_ACCEL_MIN
+from moonpilot.pose import read_ego_pose
 
 from opendbc.car.interfaces import ACCEL_MAX
 
@@ -49,10 +53,19 @@ MOONPILOT_SQUEEZE_ACCEL_MIN = MOONPILOT_CURVE_ACCEL_MIN
 MOONPILOT_PATH_OUTSIDE_LOOKAHEAD = MOONPILOT_SQUEEZE_LOOKAHEAD
 MOONPILOT_PATH_OUTSIDE_MIN_FRAC = 0.25  # of known samples in the lookahead that must be outside
 # Pose-stitched history (`egoPose` frame, Phase 3): how long past free-space strips are kept and
-# warped into the current device frame. Short enough that a hard cut or a rebase cannot leave
+# warped into the current calibrated frame. Short enough that a hard cut or a rebase cannot leave
 # stale geometry in the intersection; long enough to ride out a single frame's edge dropout.
 MOONPILOT_CORRIDOR_HISTORY_S = 1.5  # s
 MOONPILOT_CORRIDOR_HISTORY_MAX = 40  # frames; 1.5 s at 20 Hz is 30, this is the hard cap
+# Match the strip's capture time to the pose time itself, not the odometry frame that supplied it:
+# camera odometry describes motion CAM_ODO_POSE_DELAY before its frame's exposure.
+MOONPILOT_CORRIDOR_POSE_MATCH_TOL = 0.5 * DT_MDL  # s
+MOONPILOT_CORRIDOR_MATCH_WAIT_S = CAM_ODO_POSE_DELAY + 3 * DT_MDL  # s; pose delay plus transport allowance
+MOONPILOT_CORRIDOR_POSE_BUFFER = 8  # poses held for matching; well past the wait
+# Consecutive matched poses further apart than `MARGIN` times the planner's travel plus `SLACK` are a position snap
+# (GPS streak rebase), not driving: the older strips are in another frame.
+MOONPILOT_CORRIDOR_JUMP_MARGIN = 2.0
+MOONPILOT_CORRIDOR_JUMP_SLACK = 1.0  # m
 
 
 def _xy(edge):
@@ -70,7 +83,7 @@ def corridor_bounds(edge_a, edge_b, sample_x):
   """Free lateral bounds at each `sample_x`.
 
   `edge_*` are `(x, y)` sequences (one `XYZTData` road edge each). Returns `(left, right)`
-  float arrays in the device frame's y (right-positive → left is the smaller y), NaN where
+  float arrays in the calibrated frame's y (right-positive → left is the smaller y), NaN where
   `sample_x` is outside both edges' x-span or either edge is empty/too short to interp.
   """
   x_a, y_a = _xy(edge_a)
@@ -178,42 +191,54 @@ def path_outside_alert(sm, params) -> int | None:
 
 
 def _warp_xy(x, y, from_pose, to_pose):
-  """Device-frame `(x, y)` from `from_pose`'s frame into `to_pose`'s frame.
+  """Calibrated-frame `(x, y)` from `from_pose`'s frame into `to_pose`'s frame.
 
-  Poses are `(x, y, yaw)` in the GPS-seeded ENU frame (`moonpilotState.egoPose`). Relative
-  only: the absolute origin never enters, so a rebase that jumps the origin mid-history
-  leaves every stored strip inconsistent with the new one and the caller must clear.
+  Poses are `(x, y, yaw)` in the GPS-seeded ENU frame (`moonpilotState.egoPose`), left-positive. The edges are
+  right-positive, so y is reflected in and out around the left-positive rotation. Relative only: the absolute
+  origin never enters, so a rebase that jumps the origin mid-history leaves every stored strip inconsistent with
+  the new one and the caller must clear.
   """
   fx, fy, fyaw = from_pose
   tx, ty, tyaw = to_pose
+  y = -np.asarray(y, dtype=float)
   cf, sf = np.cos(fyaw), np.sin(fyaw)
   wx = fx + cf * x - sf * y
   wy = fy + sf * x + cf * y
   ct, st = np.cos(tyaw), np.sin(tyaw)
   dx, dy = wx - tx, wy - ty
-  return ct * dx + st * dy, -st * dx + ct * dy
+  return ct * dx + st * dy, st * dx - ct * dy
 
 
 class RollingCorridor:
-  """Free-space strips held in the `egoPose` frame and queried in the current one (Phase 3).
+  """Free-space strips held in the `egoPose` frame and queried in the newest frame that has a pose (Phase 3).
 
-  The model repaints `roadEdges` every frame; a strip that is solid for half a second and
-  missing for one frame should not release squeeze or clear the path-outside banner on that
-  frame. Each push stores the strip with the pose that frame was captured in; a query warps
-  every strip still inside the history window into the caller's pose and intersects the free
-  regions (max of lefts, min of rights — the narrowest strip any frame observed). Unknown
-  samples stay unknown: intersection only tightens where both frames had an answer.
+  The model repaints `roadEdges` every frame; a strip that is solid for half a second and missing for one frame
+  should not release squeeze on that frame. Each strip is registered at its model capture (`timestampEof`) with
+  the pose at that same time. Camera odometry's pose time lags its own frame by `CAM_ODO_POSE_DELAY`, so the
+  matching pose comes from a later camera frame; a strip whose pose never arrives is dropped, never given a
+  neighbour's pose. A query warps every matched
+  strip into the newest matched frame and intersects the free regions (max of lefts, min of rights — the
+  narrowest strip any frame observed), then reads the window from where the car is now: the planner's travel
+  since the current frame, plus the travel between the two frames. Unknown samples stay unknown: intersection
+  only tightens where both frames had an answer.
 
-  Requires a valid `egoPose` on every push and query. An invalid pose clears the history —
-  a rebase or a slam-toggle-off mid-window would otherwise mix frames from two origins.
+  Nothing matched, an invalid pose, or a missing capture time is the single-frame answer on the current edges.
+  An invalid pose clears the history, and so does a jump between consecutive matched poses larger than the car
+  could have travelled: a GPS streak rebase snaps position without invalidating the pose.
   """
 
   def __init__(self) -> None:
-    # (mono_s, pose, edge_a, edge_b); pose is (x, y, yaw) in ENU.
+    # (capture_s, pose, edge_a, edge_b); pose is (x, y, yaw) in ENU.
     self._hist: deque = deque()
+    self._pending: deque = deque()  # (capture_s, edge_a, edge_b), waiting for its frame's pose
+    self._poses: deque = deque(maxlen=MOONPILOT_CORRIDOR_POSE_BUFFER)  # (pose_s, pose), newest last
+    self._last_capture = -np.inf
 
   def clear(self) -> None:
     self._hist.clear()
+    self._pending.clear()
+    self._poses.clear()
+    self._last_capture = -np.inf
 
   def push(self, mono_s: float, pose, edge_a, edge_b) -> None:
     self._hist.append((mono_s, tuple(pose), edge_a, edge_b))
@@ -256,3 +281,51 @@ class RollingCorridor:
     left, right = self.fused_bounds(pose, sample_x)
     return _squeeze_accel(left, right, sample_x, x_ego)
 
+  def _register(self, capture: float, v_ego: float) -> None:
+    """Move every pending strip whose frame's pose has arrived into the history, oldest first."""
+    waiting = deque()
+    for cap, edge_a, edge_b in self._pending:
+      if cap < self._last_capture - MOONPILOT_CORRIDOR_MATCH_WAIT_S:
+        continue  # its pose never came
+      target = cap
+      pose_s, pose = min(self._poses, key=lambda p: abs(p[0] - target), default=(np.inf, None))
+      if pose is None or abs(pose_s - target) > MOONPILOT_CORRIDOR_POSE_MATCH_TOL:
+        waiting.append((cap, edge_a, edge_b))
+        continue
+      if self._hist:
+        last_cap, last_pose = self._hist[-1][:2]
+        reach = MOONPILOT_CORRIDOR_JUMP_MARGIN * max(v_ego, 0.0) * (cap - last_cap) + MOONPILOT_CORRIDOR_JUMP_SLACK
+        if np.hypot(pose[0] - last_pose[0], pose[1] - last_pose[1]) > reach:
+          self._hist.clear()
+      self.push(cap, pose, edge_a, edge_b)
+    self._pending = waiting
+
+  def squeeze(self, model, state, now_ns, x_ego, v_ego) -> float:
+    """The squeeze candidate for this model frame. `state` is `moonpilot_state(sm)` (or None), `x_ego` the travel
+    since this frame's capture, `v_ego` the planner's speed. ACCEL_MAX unless there are two edges."""
+    pose = read_ego_pose(state, now_ns)
+    if pose is None:
+      self.clear()
+    else:
+      pose_s = state.egoPose.monoTime * 1e-9
+      if not self._poses or pose_s != self._poses[-1][0]:
+        self._poses.append((pose_s, pose))
+    edges = model.roadEdges
+    if len(edges) < 2:
+      return ACCEL_MAX
+    capture = model.timestampEof * 1e-9
+    if pose is not None and capture > 0.0:
+      if capture < self._last_capture:  # the model's clock went backwards: nothing held is comparable
+        self.clear()
+        self._poses.append((state.egoPose.monoTime * 1e-9, pose))
+      if capture > self._last_capture:
+        self._pending.append((capture, edges[0], edges[1]))
+        self._last_capture = capture
+      self._register(capture, v_ego)
+      if self._hist and capture - self._hist[-1][0] <= MOONPILOT_CORRIDOR_MATCH_WAIT_S:
+        cap, pose_m = self._hist[-1][:2]
+        history = self.squeeze_accel(pose_m, ModelConstants.X_IDXS, x_ego + max(v_ego, 0.0) * (capture - cap))
+        if cap < capture:
+          return min(history, squeeze_accel(edges[0], edges[1], ModelConstants.X_IDXS, x_ego))
+        return history
+    return squeeze_accel(edges[0], edges[1], ModelConstants.X_IDXS, x_ego)

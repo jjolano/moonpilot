@@ -46,9 +46,9 @@ KEYS = ("t", "v", "a", "gas", "brake", "cruise", "active", "drive", "lead", "gap
 def episodes(mask: np.ndarray, t: np.ndarray, group: np.ndarray, merge_s: float = MERGE_S) -> list[slice]:
   """Runs of `mask` as episodes: runs in the same group (drive) no more than `merge_s` apart in time are joined."""
   pieces = []
-  for r in runs(mask):  # a run is cut where the group changes, then pieces are joined within their group
-    cuts = (np.flatnonzero(group[r.start + 1:r.stop] != group[r.start:r.stop - 1]) + r.start + 1).tolist()
-    pieces += [slice(a, b) for a, b in zip([r.start, *cuts], [*cuts, r.stop], strict=True)]
+  for r in runs(mask):  # a run is cut where the group changes or the log skips more than merge_s, then pieces are joined within their group
+    cuts = np.flatnonzero((group[r.start + 1:r.stop] != group[r.start:r.stop - 1]) | (np.diff(t[r.start:r.stop]) > merge_s)) + r.start + 1
+    pieces += [slice(a, b) for a, b in zip([r.start, *cuts.tolist()], [*cuts.tolist(), r.stop], strict=True)]
   merged: list[slice] = []
   for r in pieces:
     last = merged[-1] if merged else None
@@ -66,7 +66,7 @@ def _build(route, root, segs):
   for mono, messages, _, plan_msg in ExtractReader(data).rows():
     cs, cc = messages["carState"].carState, messages["carControl"].carControl
     lead, mv = messages["radarState"].radarState.leadOne, messages["modelV2"].modelV2
-    plan = plan_msg
+    plan = plan_msg.longitudinalPlan if plan_msg is not None else None
     one = mv.leadsV3[0] if len(mv.leadsV3) else None
     rows.append((
       (mono - t0) * 1e-9, cs.vEgo, cs.aEgo, cs.gasPressed, cs.brakePressed, cs.cruiseState.enabled, cc.longActive,

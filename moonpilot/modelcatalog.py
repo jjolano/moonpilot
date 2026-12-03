@@ -279,7 +279,8 @@ def verify_downloaded(recipe: str) -> str | None:
   return None
 
 
-def artifact_bytes(catalog, recipe: str) -> int:
-  """What a recipe would put on disk, for the capacity check before any download starts."""
-  recipe_object = catalog.resolve(recipe)
-  return sum(int(member["artifact"]["size"]) for member in recipe_object.data["members"].values())
+def artifact_bytes(catalog, recipe: str) -> tuple[int, int]:
+  """What a recipe would put on disk, for the capacity check before any download starts: the total
+  and the largest member."""
+  sizes = [int(member["artifact"]["size"]) for member in catalog.resolve(recipe).data["members"].values()]
+  return sum(sizes), max(sizes, default=0)

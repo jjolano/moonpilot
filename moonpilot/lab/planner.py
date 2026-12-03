@@ -28,7 +28,7 @@ from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.tools.lib.logreader import LogReader
 from moonpilot.latency import MOONPILOT_LAG_BLOCKS_KEY, MOONPILOT_LAG_HISTORY_KEY, MOONPILOT_LAG_KEY
-from moonpilot.radar_latency import MOONPILOT_RADAR_LATENCY_KEY, MOONPILOT_RADAR_LATENCY_SAMPLES_KEY
+from moonpilot.radar_latency import MOONPILOT_RADAR_LATENCY_KEY, MOONPILOT_RADAR_LATENCY_SAMPLES_KEY, MOONPILOT_RADAR_LATENCY_EVIDENCE_KEY
 from moonpilot.features import BRAKE_BAND, ENGINE_COAST
 from moonpilot.longcontrol import MoonpilotLongControl
 from moonpilot.longitudinal import MOONPILOT_STOP_REST, LongitudinalPlanSource, MoonpilotLongitudinalPlanner, lead_band
@@ -84,11 +84,13 @@ class ReplaySubMaster:
   read time; the planner's path-age calculation needs the model's publish stamp there.
   """
 
-  def __init__(self, messages, stamps, now_ns):
+  def __init__(self, messages, stamps, now_ns, prev_stamps=None):
     self.messages = messages
     self.logMonoTime = dict(stamps)
     self.recv_time = {k: v * 1e-9 for k, v in stamps.items()}
-    self.valid = {k: k in stamps for k in MESSAGES}
+    self.valid = {k: bool(messages[k].valid) if k in messages else False for k in MESSAGES}
+    # a service is `updated` when its stamp differs from the previous row's; the first row has no previous, so all are
+    self.updated = {k: prev_stamps is None or stamps.get(k) != prev_stamps.get(k) for k in MESSAGES}
     self.alive = {}
     self.freq_ok = dict.fromkeys(MESSAGES, True)
     now = now_ns * 1e-9
@@ -172,9 +174,11 @@ def replay(route, data, root=DEFAULT_ROOT, overrides=None, details=False):
   planner = MoonpilotLongitudinalPlanner(cp, params=params, clock=clock)
   replayed, logged, active = [], [], []
   detail_rows = [] if details else None
+  prev_stamps = None
   for mono, messages, stamps, plan in ExtractReader(data).rows():
     clock.now_ns = mono
-    sm = ReplaySubMaster(messages, stamps, mono)
+    sm = ReplaySubMaster(messages, stamps, mono, prev_stamps)
+    prev_stamps = stamps
     planner.update(sm)
     replayed.append(planner.output_a_target)
     plan_reader = plan.longitudinalPlan if plan is not None else None
@@ -833,8 +837,8 @@ def _fly_lagged(v0, v_set_kph, gap0, v_lead0, a_lead_fn, T, seed=None, engine_co
       out[k].append(x)
     a = plant.step(float(planner.output_a_target), v)
     v_next = max(0.0, v_lead + float(a_lead_fn(i * DT_MDL, v_lead)) * DT_MDL)
-    v = max(0.0, v + a * DT_MDL)
-    gap += (0.5 * (v_lead + v_next) - v) * DT_MDL
+    v_prev, v = v, max(0.0, v + a * DT_MDL)
+    gap += (0.5 * (v_lead + v_next) - 0.5 * (v_prev + v)) * DT_MDL
     v_lead = v_next
   return {k: np.asarray(x) for k, x in out.items()}
 
@@ -1201,7 +1205,7 @@ def _calibration(route, root):
   """The learned horizons a drive's initData recorded — longitudinal lag and radar latency — as planner params."""
   params = replay_params(route, root)
   keys = (MOONPILOT_LAG_KEY, MOONPILOT_LAG_BLOCKS_KEY, MOONPILOT_LAG_HISTORY_KEY,
-          MOONPILOT_RADAR_LATENCY_KEY, MOONPILOT_RADAR_LATENCY_SAMPLES_KEY)
+          MOONPILOT_RADAR_LATENCY_KEY, MOONPILOT_RADAR_LATENCY_SAMPLES_KEY, MOONPILOT_RADAR_LATENCY_EVIDENCE_KEY)
   return {key: params.get(key) for key in keys if params.values.get(key)}
 
 

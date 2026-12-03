@@ -15,7 +15,8 @@ from moonpilot.learned import PERSIST_EVERY, completed_blocks, restore_blocks
 MOONPILOT_LAT_LAG_MIN_SPEED = 10.0  # m/s
 MOONPILOT_LAT_LAG_BLOCK_COUNT = 10
 MOONPILOT_LAT_LAG_VERSION = 1000  # fork band; stock lagd's VERSION is 1
-# The measured applied-delay replay is documented in `docs/curvature.md`.
+# The measured applied-delay replay is documented in `docs/curvature.md`. The cap is the controller's and modeld's, not the
+# published value's: torqued pairs yaw acceleration with torque `lateralDelay` earlier, so it needs the delay as measured.
 MOONPILOT_LAT_LAG_MAX_APPLIED = 0.25  # s
 MOONPILOT_LAT_LAG_KEY = "LiveDelay"  # upstream's cache, so both reset-calibration buttons clear it
 
@@ -38,6 +39,11 @@ def cached_lag_blocks(params, CP) -> list[float]:
   return blocks
 
 
+def applied_lat_delay(published: float) -> float:
+  """The delay controlsd, modeld and the lab's controller replay plan with; torqued reads the published value."""
+  return min(published, MOONPILOT_LAT_LAG_MAX_APPLIED)
+
+
 class MoonpilotLagEstimator(LateralLagEstimator):
   def __init__(self, CP, dt: float):
     super().__init__(CP, dt, block_count=MOONPILOT_LAT_LAG_BLOCK_COUNT, min_vego=MOONPILOT_LAT_LAG_MIN_SPEED)
@@ -47,7 +53,6 @@ class MoonpilotLagEstimator(LateralLagEstimator):
 
   def get_msg(self, valid: bool, debug: bool = False):
     msg = super().get_msg(valid, debug)
-    msg.lateralDelay.lateralDelay = min(msg.lateralDelay.lateralDelay, MOONPILOT_LAT_LAG_MAX_APPLIED)
     msg.lateralDelay.points = completed_blocks(self.block_avg)
     msg.lateralDelay.version = MOONPILOT_LAT_LAG_VERSION
     return msg

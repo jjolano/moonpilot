@@ -85,9 +85,11 @@
     // stands. 0 is "no evidence", which is what a value written before this
     // key existed reads as.
     {"MoonpilotLongLagBlocks", {PERSISTENT, INT, "0"}},
-    // The completed blocks behind MoonpilotLongLag, oldest first, so a boot
-    // resumes the history itself rather than that many copies of its mean.
-    // Written beside the value and count, which stay what modeld reads.
+    // The completed blocks behind MoonpilotLongLag, as {"version": 2,
+    // "blocks": [...]}, oldest first, so a boot resumes the history itself
+    // rather than that many copies of its mean. modeld and the planner both
+    // derive the delay from it; a legacy bare list (or the scalar alone) was
+    // measured one frame short and migrates by +DT_MDL on read.
     {"MoonpilotLongLagHistory", {PERSISTENT, JSON}},
     // Learned onroad from positive command ramps versus `carState.aEgo`.
     // Tightens only the longitudinal comfort-side jerk; the braking and
@@ -103,12 +105,14 @@
     // nothing; the applied value is clamped so a wrong offset alone cannot
     // take level road past MOONPILOT_COAST_GRADE_MIN.
     {"MoonpilotPitchOffset", {PERSISTENT, FLOAT, "0.0"}},
-    // Learned onroad by moonpilot/radar_latency.py: a radar lead's sensor
-    // latency in seconds, added to the lead's age when planning. 0.0 means
-    // nothing measured yet (pass-through); the applied value is one-sided
-    // [0, 0.3]. The evidence count rides with it so partial drives accumulate.
+    // Learned onroad by moonpilot/radar_latency.py: the signed residual between
+    // radard's speed alignment and the radar's real latency, in seconds, from a
+    // within-track regression of vLead on aEgo. Added, clamped to [0, 0.3], to
+    // a radar lead's age on top of CP.radarDelay. Scalar and count are
+    // summaries; the atomic evidence stores the pooled regression sums.
     {"MoonpilotRadarLatency", {PERSISTENT, FLOAT, "0.0"}},
     {"MoonpilotRadarLatencySamples", {PERSISTENT, INT, "0"}},
+    {"MoonpilotRadarLatencyEvidence", {PERSISTENT, JSON}},
     {"MoonpilotOffroad",
      {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL, "0"}},
     // Model marketplace, moonpilot/models.py. The two desired strings are the

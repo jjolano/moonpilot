@@ -36,8 +36,9 @@ from moonpilot.jerk import (
   MOONPILOT_LONG_JERK_SCALE_KEY,
 )
 from moonpilot.learned import PERSIST_EVERY
+from moonpilot.longitudinal import MOONPILOT_COAST_FLAT_ACCEL, coast_accel
 from moonpilot.jerk import MOONPILOT_BRAKE_EXIT_JERK, MOONPILOT_JERK_RAMP_V, MOONPILOT_JERK_UP
-from moonpilot.tests.harness import Source, car_params, inputs, path, planner as make_planner
+from moonpilot.tests.harness import Source, car_params, inputs, lead as make_lead, path, planner as make_planner
 
 
 class TestCurveSpeed(unittest.TestCase):
@@ -457,11 +458,18 @@ class TestCurveSpeed(unittest.TestCase):
     self.assertNotIn(MOONPILOT_CURVE_BIAS_KEY, measuring.params.puts)
 
   def test_the_longitudinal_jerk_scale_persists_only_after_estimation(self):
+    # A brake press keeps the learner from teaching on the planner's own ramp out of rest, which has no road response
+    # in this fixture: what is pinned is persistence of the seed, not learning.
+    def pressed():
+      sm = inputs()
+      sm["carState"].brakePressed = True
+      return sm
+
     planner = make_planner()
     planner.long_jerk.seed(0.75, MOONPILOT_LONG_JERK_MIN_SAMPLES)
     for _ in range(PERSIST_EVERY):
-      planner.update(inputs())
-    self.assertEqual(planner.params.puts.get(MOONPILOT_LONG_JERK_SCALE_KEY), 0.75)
+      planner.update(pressed())
+    self.assertAlmostEqual(planner.params.puts.get(MOONPILOT_LONG_JERK_SCALE_KEY), 0.75, places=9)
 
     measuring = make_planner()
     for _ in range(PERSIST_EVERY):
@@ -546,6 +554,100 @@ class TestSqueeze(unittest.TestCase):
     for _ in range(5):
       on.update(inputs(road_edges=edges))
     self.assertGreaterEqual(on.output_a_target, MOONPILOT_SQUEEZE_ACCEL_MIN - 1e-9)
+
+
+class TestPlannerInputs(unittest.TestCase):
+  """What the planner reads each frame: pose validity, the radar frame's freshness, and what the learners are fed."""
+
+  def _settle(self, pitch=0.0, pose=True, vp_valid=True, frames=150):
+    planner = make_planner()
+    for _ in range(frames):
+      sm = inputs(v_ego=20.0, v_cruise_kph=108.0, throttle_prob=0.0, pitch=pitch)
+      if not pose:
+        sm["carControl"].orientationNED = []
+      sm.valid["vehicleParameters"] = vp_valid
+      planner.update(sm)
+    return planner
+
+  def test_no_pose_with_throttle_denied_settles_at_the_level_road_coast(self):
+    planner = self._settle(pose=False)
+    self.assertLessEqual(planner.output_a_target, 0.0)
+    self.assertAlmostEqual(planner.output_a_target, MOONPILOT_COAST_FLAT_ACCEL, places=6)
+
+  def test_a_valid_descent_still_permits_its_positive_coast(self):
+    planner = self._settle(pitch=-0.1)
+    self.assertAlmostEqual(planner.output_a_target, coast_accel(-0.1), places=6)
+    self.assertGreater(planner.output_a_target, 0.2)
+
+  def test_invalid_vehicle_parameters_is_no_pose(self):
+    """`paramsd`'s validity carries deviceMotion's, and controlsd copies the orientation whatever locationd says."""
+    valid, invalid = self._settle(pitch=-0.1), self._settle(pitch=-0.1, vp_valid=False)
+    self.assertGreater(valid.pitch_offset.samples, 0)
+    self.assertEqual(invalid.pitch_offset.samples, 0)
+    self.assertAlmostEqual(invalid.output_a_target, MOONPILOT_COAST_FLAT_ACCEL, places=6)
+
+  def test_nonfinite_or_unavailable_car_control_is_no_pose(self):
+    for pitch, valid, alive in ((float("nan"), True, True), (float("inf"), True, True),
+                                (-0.1, False, True), (-0.1, True, False)):
+      with self.subTest(pitch=pitch, valid=valid, alive=alive):
+        planner = make_planner()
+        for _ in range(150):
+          sm = inputs(v_ego=20.0, v_cruise_kph=108.0, throttle_prob=0.0, pitch=pitch)
+          sm.valid.update(vehicleParameters=True, carControl=valid)
+          sm.alive["carControl"] = alive
+          planner.update(sm)
+        self.assertEqual(planner.pitch_offset.samples, 0)
+        self.assertAlmostEqual(planner.output_a_target, MOONPILOT_COAST_FLAT_ACCEL, places=6)
+
+  def test_a_reused_radar_frame_adds_no_estimator_sample(self):
+    planner = make_planner()
+    fresh = inputs(v_ego=20.0, lead=make_lead(40.0, 18.0))
+    reused = inputs(v_ego=20.0, lead=make_lead(40.0, 18.0))
+    reused.updated = {"radarState": False}
+    with mock.patch.object(planner.radar_latency, "update", wraps=planner.radar_latency.update) as latency, \
+         mock.patch.object(planner.lead_accel[0], "update", wraps=planner.lead_accel[0].update) as lead_update:
+      planner.update(fresh)
+      held = planner.lead_prev[0]
+      for _ in range(5):
+        planner.update(reused)
+      self.assertEqual((latency.call_count, lead_update.call_count), (1, 1))
+      self.assertEqual(len(planner.lead_accel[0]._samples), 1)
+      self.assertEqual(planner.lead_prev[0], held)
+      planner.update(fresh)
+      self.assertEqual((latency.call_count, lead_update.call_count), (2, 2))
+      self.assertEqual(len(planner.lead_accel[0]._samples), 2)
+    # the estimator is stamped with the radar frame's time and the latency one is fed raw aEgo
+    self.assertEqual(lead_update.call_args.args[1], fresh.logMonoTime["radarState"] * 1e-9)
+    self.assertEqual(latency.call_args.args[1], fresh["carState"].aEgo)
+
+  def test_reused_radar_does_not_refresh_the_hold_snapshot(self):
+    # Closing at 10 m/s for six ticks spends 3 m. At dropout only the second track is
+    # still outside the hold's 40 m cutoff; counting only the final tick would retain both.
+    for gap, source in ((42.0, Source.cruise), (45.0, Source.lead0)):
+      with self.subTest(gap=gap):
+        planner = make_planner()
+        sm = inputs(v_ego=20.0, lead=make_lead(gap, 10.0))
+        planner.update(sm)
+        sm.updated = {"radarState": False}
+        for _ in range(5):
+          planner.update(sm)
+        planner.update(inputs(v_ego=20.0))
+        self.assertEqual(planner.source, source)
+
+  def test_learners_see_the_command_and_the_measurement_of_the_same_frame(self):
+    planner = make_planner()
+    with mock.patch.object(planner.long_lag, "update") as lag, mock.patch.object(planner.long_jerk, "update") as jerk:
+      previous = planner.output_a_target
+      sm = inputs(v_ego=20.0, v_cruise_kph=108.0, a_ego=3.7, lead=make_lead(30.0, 15.0))  # a_ego beyond ACCEL_MAX: raw, unclipped
+      planner.update(sm)
+    self.assertNotEqual(planner.output_a_target, previous)
+    for estimator in (lag, jerk):
+      command, measured = estimator.call_args.args[:2]
+      self.assertEqual(command, planner.output_a_target)
+      self.assertEqual(measured, sm["carState"].aEgo)
+      self.assertAlmostEqual(measured, 3.7, places=5)
+    self.assertTrue(lag.call_args.args[2])
+    self.assertEqual(planner.action_t, planner.long_lag.applied_delay() + planner.dt)
 
 
 if __name__ == "__main__":

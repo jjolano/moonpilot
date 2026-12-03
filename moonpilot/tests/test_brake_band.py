@@ -2,6 +2,7 @@
 
 import unittest
 
+import numpy as np
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
@@ -129,6 +130,42 @@ class TestBrakeBand(unittest.TestCase):
       settled[on] = planner.output_a_target
     self.assertLess(settled[False], MOONPILOT_BRAKE_BAND_FLOOR)  # the ceiling is a real coast, inside the band's raise
     self.assertAlmostEqual(settled[True], settled[False], delta=1e-9)
+
+
+class TestPublishedPlanShaping(unittest.TestCase):
+  """The published rollout is shaped like the command: the same band, floor and `cruise_cap` bound, on its own copy of the press."""
+
+  def _settled(self, on=True, **kwargs):
+    planner = make_planner(overrides={"MoonpilotBrakeBand": on}, **kwargs)
+    for _ in range(100):
+      planner.update(inputs(v_ego=COAST_SET_SPEED + 1.0, v_cruise_kph=COAST_SET_SPEED * 3.6))
+    return planner
+
+  def test_the_plan_holds_the_coast_floor_the_command_holds(self):
+    planner = self._settled()
+    self.assertAlmostEqual(planner.output_a_target, MOONPILOT_BRAKE_BAND_FLOOR, delta=1e-9)
+    np.testing.assert_allclose(planner.a_desired_trajectory, MOONPILOT_BRAKE_BAND_FLOOR, atol=1e-9)
+
+  def test_the_band_off_publishes_the_raw_policy(self):
+    plan = self._settled(on=False).a_desired_trajectory
+    self.assertLess(float(plan.min()), MOONPILOT_BRAKE_BAND_FLOOR - 0.05)
+
+  def test_the_rollout_does_not_advance_the_commands_press(self):
+    planner = make_planner()
+    sm = inputs(v_ego=COAST_SET_SPEED + 1.0, v_cruise_kph=COAST_SET_SPEED * 3.6, lead=lead(12.0, 0.0))
+    planner.update(sm)
+    self.assertTrue(planner.brake_band.pressing)
+    self.assertEqual(planner.brake_band.held, 0.0)
+    planner.update(sm)
+    self.assertAlmostEqual(planner.brake_band.held, DT_MDL, delta=1e-12)
+    self.assertEqual(float(planner.a_desired_trajectory[0]), planner.output_a_target)
+
+  def test_no_shaping_while_the_planner_resets(self):
+    planner = make_planner()
+    sm = inputs(v_ego=COAST_SET_SPEED + 1.0, v_cruise_kph=COAST_SET_SPEED * 3.6)
+    sm["controlsState"].longControlState = car.CarControl.Actuators.LongControlState.off
+    planner.update(sm)
+    self.assertLess(float(planner.a_desired_trajectory.min()), MOONPILOT_BRAKE_BAND_FLOOR - 0.05)
 
 
 if __name__ == "__main__":

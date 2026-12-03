@@ -40,7 +40,9 @@ MOONPILOT_INPATH_RC = 1.0  # s; decay time constant of the asymmetric inPath fil
 # was latched out of path on 67 % of them (t_follow 0.81 of the personality's). With the floor at 1.0 m: 1.5 % and 0.7 %. An
 # adjacent lead still reads out of path (unfiltered below ENTER on 59 % of 60-90 m frames, against 75 % unfloored), and a floor
 # of 0.5 m leaves the in-lane figures at 2.4 % / 1.4 %. `python -m moonpilot.lab inpath --routes longitudinal manual-approach`
-# prints the table.
+# prints the table. Re-run after lead samples beyond the ego path's x span stopped counting (routes 000003f8/44d/400, the
+# shipped floor and horizon): in-lane frames with a lead were latched 0.000 in every range bin (0.852 at 60-90 m under the drives'
+# weighting) and adjacent ones 0.040 at 60-90 m, so excluding those samples did not reopen the latch.
 MOONPILOT_INPATH_YSTD_FLOOR = 1.0  # m
 # Dense where a cut-in matters, none of it past the ~4 s where a cut-in can still be avoided.
 MOONPILOT_INPATH_HORIZON = 4.0  # s; the last sample the grid is evaluated at, and so the last one
@@ -132,6 +134,12 @@ def same_car(a, b) -> bool:
   )
 
 
+def _slope(t, v) -> float:
+  """Least-squares slope of v over t."""
+  tc = t - t.mean()
+  return float(tc @ (v - v.mean()) / (tc @ tc))
+
+
 class LeadAccelEstimator:
   """A lead's acceleration from the slope of `vLead` over a short window.
 
@@ -168,12 +176,16 @@ class LeadAccelEstimator:
   One instance per radarState slot, updated every frame *including* the frames where the slot is
   absent — the reset is what keeps a new lead from inheriting the previous one's samples, and
   `same_car` is what keeps a new track on the same vehicle from being a new lead. Sample
-  spacing is one model frame by construction: radard publishes `radarState` once per `modelV2`
-  frame (`radard.py:263-272`), and plannerd is polled on the same message.
+  spacing is one model frame nominally: radard publishes `radarState` once per `modelV2`
+  frame (`radard.py:263-272`). A frame plannerd skipped would then stretch the slope, so callers
+  pass the radar frame's time `t` (once per NEW frame) and the slope is fitted on real times;
+  without `t` the nominal spacing stands.
   """
 
   def __init__(self, dt: float = DT_MDL, fast_streak: int = MOONPILOT_LEAD_ACCEL_FAST_STREAK):
     self._samples: deque[float] = deque(maxlen=MOONPILOT_LEAD_ACCEL_WINDOW)
+    self._times: deque[float] = deque(maxlen=MOONPILOT_LEAD_ACCEL_WINDOW)
+    self._dt = dt
     self._track: tuple[bool, bool, int] | None = None
     self._last = None
     self._fast_streak = 0
@@ -185,20 +197,22 @@ class LeadAccelEstimator:
     self._weights = {n: (np.arange(n) - (n - 1) / 2.0) * (12.0 / (dt * n * (n * n - 1)))
                      for n in range(MOONPILOT_LEAD_ACCEL_MIN_SAMPLES, MOONPILOT_LEAD_ACCEL_WINDOW + 1)}
 
-  def update(self, lead) -> tuple[float, float]:
-    a_lead, a_lead_tau = self._estimate(lead)
+  def update(self, lead, t: float | None = None) -> tuple[float, float]:
+    """`t` is the radar frame's time in seconds; call once per new radar frame."""
+    a_lead, a_lead_tau = self._estimate(lead, t)
     if lead.present and math.isfinite(a_lead):
       self.a_slow = self._slow.update(a_lead)
     else:  # an empty slot, or a vision lead's NaN `aLeadK`: start over rather than carry a NaN forward
       self._slow.x = self.a_slow = 0.0
     return a_lead, a_lead_tau
 
-  def _estimate(self, lead) -> tuple[float, float]:
+  def _estimate(self, lead, t) -> tuple[float, float]:
     track = (bool(lead.present), bool(lead.radar), int(lead.radarTrackId))
     v_lead = float(lead.vLead)
     same = track[:2] == (True, True) and self._track is not None and self._track[:2] == track[:2] and self._last is not None and same_car(self._last, lead)
     if (track != self._track and not same) or (self._samples and abs(v_lead - self._samples[-1]) > MOONPILOT_LEAD_SPEED_JUMP):
       self._samples.clear()
+      self._times.clear()
       self._fast_streak = 0
       # A new lead's decay is new too: radard builds a fresh `Track` — and a fresh filter — for a new
       # `radarTrackId`, so carrying the old track's value over would tell the rollout that this lead's
@@ -212,16 +226,24 @@ class LeadAccelEstimator:
     # No window to read from: hand back radard's own pair, which is self-consistent by construction.
     if not (lead.present and lead.radar):
       return float(lead.aLeadK), float(lead.aLeadTau)
+    # Real sample times only while they advance; anything else is today's nominal spacing.
+    real = t is not None and (not self._times or t > self._times[-1])
+    self._times.append(t if real else (self._times[-1] + self._dt if self._times else 0.0))
     self._samples.append(v_lead)
     if len(self._samples) < MOONPILOT_LEAD_ACCEL_MIN_SAMPLES:
       return float(lead.aLeadK), float(lead.aLeadTau)
 
     n = len(self._samples)
     samples = np.fromiter(self._samples, float, n)
-    a_lead = float(self._weights[n] @ samples)
+    if real:
+      times = np.fromiter(self._times, float, n)
+      a_lead = _slope(times, samples)
+    else:
+      a_lead = float(self._weights[n] @ samples)
 
     if n >= MOONPILOT_LEAD_ACCEL_FAST:
-      a_fast = float(self._weights[MOONPILOT_LEAD_ACCEL_FAST] @ samples[-MOONPILOT_LEAD_ACCEL_FAST:])
+      k = MOONPILOT_LEAD_ACCEL_FAST
+      a_fast = _slope(times[-k:], samples[-k:]) if real else float(self._weights[k] @ samples[-k:])
       self._fast_streak = self._fast_streak + 1 if a_fast < a_lead - MOONPILOT_LEAD_ACCEL_FAST_MARGIN else 0
       if self._fast_streak >= self._fast_streak_required:
         a_lead = min(a_lead, a_fast)
@@ -273,6 +295,9 @@ def lead_in_path_prob(x, y, y_std, ego_path_x, ego_path_y) -> list[float]:
 
   probs = []
   for i, (xi, yi) in enumerate(zip(x, y, strict=True)):
+    if not ego_path_x[0] <= xi <= ego_path_x[-1]:  # beyond the path `np.interp` would hold its last y: no evidence
+      probs.append(1.0)
+      continue
     dy = yi - (-float(np.interp(xi, ego_path_x, ego_path_y)))
     s = max(float(y_std[i]), MOONPILOT_MIN_Y_STD) if i < y_std.size else MOONPILOT_MIN_Y_STD
     w = MOONPILOT_PATH_HALF_WIDTH
@@ -299,15 +324,20 @@ def lead_in_path(t, x, y, y_std, ego_path_x, ego_path_y, filt) -> float:
   y_d = np.interp(MOONPILOT_INPATH_GRID, t, y)
   s_d = np.interp(MOONPILOT_INPATH_GRID, t, y_std) if len(y_std) >= 2 else np.full(MOONPILOT_INPATH_GRID.shape, MOONPILOT_MIN_Y_STD)
 
+  inside = (x_d >= ego_path_x[0]) & (x_d <= ego_path_x[-1])
   probs = np.array(lead_in_path_prob(x_d, y_d, s_d, ego_path_x, ego_path_y), dtype=float)
   s_weighted = np.maximum(s_d[: probs.size], MOONPILOT_INPATH_YSTD_FLOOR)
-  weights = 1.0 / s_weighted**2
-  raw = float(np.sum(probs * weights) / np.sum(weights))
+  weights = np.where(inside, 1.0 / s_weighted**2, 0.0)
+  # A sample past the path's last x says nothing about the path: `np.interp` would hold the last y there.
+  raw = float(np.sum(probs * weights) / np.sum(weights)) if weights.any() else 1.0
   return rise_hold(raw, filt)
 
 
-def _empty(slot: int, filt) -> dict:
-  filt.x = 1.0
+def _empty(slot: int, filt=None) -> dict:
+  """The empty slot. Passing `filt` resets the inPath filter: only a slot published empty or radar-only does, a present
+  vision slot's filter carries across frames."""
+  if filt is not None:
+    filt.x = 1.0
   return {
     "present": False,
     "prob": 0.0,
@@ -362,8 +392,10 @@ def normalize_lead(slot, model_lead, fused_lead, ego_path_x, ego_path_y, in_path
 
   t = np.asarray(model_lead.t, dtype=float)
   y_std = np.asarray(model_lead.yStd, dtype=float)
+  if not (np.isfinite(model_x).all() and np.isfinite(model_y).all() and np.isfinite(y_std).all()):
+    return _empty(slot, in_path_filter)  # a NaN would make every probability below NaN, and the filter with it
 
-  lead = _empty(slot, in_path_filter)
+  lead = _empty(slot)
   lead.update({
     "present": True,
     "prob": prob,
@@ -401,7 +433,7 @@ def lead_danger_factor(sm, params: Params, default: float) -> float:
     return default
 
   leads = _moonpilot_leads(sm)
-  if leads is None or len(leads) == 0 or not leads[0].present:
+  if leads is None or len(leads) == 0 or not leads[0].present or not math.isfinite(leads[0].inPath):
     return default
 
   # One scalar shared by both MPC leads, so only the nearest one's prediction can be acted on.
@@ -415,7 +447,7 @@ def nearest_lead_in_path(sm) -> float:
   zone to scale and scales its time gap instead.
   """
   leads = _moonpilot_leads(sm)
-  if leads is None or len(leads) == 0 or not leads[0].present:
+  if leads is None or len(leads) == 0 or not leads[0].present or not math.isfinite(leads[0].inPath):
     return 1.0
   return float(leads[0].inPath)
 

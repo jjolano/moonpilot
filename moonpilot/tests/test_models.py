@@ -93,6 +93,14 @@ class TestMemberReason(unittest.TestCase):
     member["slices"] = dict(member["slices"], hidden_state=[0, 256])
     self.assertEqual(modelprotocols.set_reason(modelprotocols.SUPERCOMBO, {"supercombo": member}), modelprotocols.HIDDEN_STATE_MISMATCH)
 
+  def test_a_spatial_feature_buffer_is_compared_by_its_whole_feature(self):
+    member = self.member()
+    member["input_shapes"]["features_buffer"] = [1, 25, 32, 512]
+    member["slices"] = dict(member["slices"], hidden_state=[0, 32 * 512])
+    self.assertIsNone(modelprotocols.set_reason(modelprotocols.SUPERCOMBO, {"supercombo": member}))
+    member["slices"] = dict(member["slices"], hidden_state=[0, 512])
+    self.assertEqual(modelprotocols.set_reason(modelprotocols.SUPERCOMBO, {"supercombo": member}), modelprotocols.HIDDEN_STATE_MISMATCH)
+
   def test_the_action_era_decides_which_files_a_member_may_be_in(self):
     old_head = self.member(slices={**{name: [0, 8] for name in modelprotocols.DRIVING_SLICES}, "action": [0, 2]}, published_at="2026-05-05T18:16:17-07:00")
     new_head = self.member(slices={**{name: [0, 8] for name in modelprotocols.DRIVING_SLICES}, "action": [0, 2]}, published_at="2026-06-02T18:14:34-07:00")
@@ -548,6 +556,15 @@ class TestCapacity(unittest.TestCase):
       mock.patch.object(modelstatus, "store_usage", lambda: modelstatus.MAX_STORE_BYTES),
     ):
       self.assertEqual(modelstatus.capacity_reason(1), modelstatus.STORE_FULL)
+
+  def test_the_artifact_ceiling_is_for_the_largest_member_not_the_package(self):
+    mib = 1024 * 1024
+    with (
+      mock.patch.object(modelstatus, "free_bytes", lambda: modelstatus.MAX_STORE_BYTES),
+      mock.patch.object(modelstatus, "store_usage", lambda: 0),
+    ):
+      self.assertIsNone(modelstatus.capacity_reason(320 * mib, 160 * mib))
+      self.assertEqual(modelstatus.capacity_reason(320 * mib, 301 * mib), modelstatus.TOO_LARGE)
 
 
 class TestJobReporting(unittest.TestCase):

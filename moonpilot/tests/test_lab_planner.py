@@ -1,6 +1,8 @@
 import math
 import pickle
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -8,9 +10,12 @@ from openpilot.common.realtime import DT_CTRL, DT_MDL
 
 from moonpilot.lab.plant import PLANT_MIN_FRAMES, _PlantGain, _plant_table
 from moonpilot.lab.probes import _scorecard_checks
-from moonpilot.lab.driver import _pumps
+from moonpilot.lab import moving_mean
+from moonpilot.lab import planner as lab_planner
+from moonpilot.lab.driver import _ego_line_probs, _follow_stretches, _pumps, _stretch_rows
 from moonpilot.lab.planner import (
-  HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, _LaggedPlant, _curve_episodes, _launch_episodes, _rest_gaps, _shape_line, _split_routes, control_rate_dt,
+  HOLD_FLY_DEAD_S, HOLD_FLY_TAU_S, ReplaySubMaster, _LaggedPlant, _curve_episodes, _fly_lagged, _launch_episodes, _rest_gaps, _shape_line,
+  _split_routes, control_rate_dt,
 )
 from moonpilot.longitudinal import LongitudinalPlanSource
 
@@ -222,6 +227,99 @@ class TestCurveEpisodes(unittest.TestCase):
     source[45:50] = lead0  # a lead wins the first half of the last run
     active[50:55] = False  # and the driver has the rest
     self.assertEqual(_curve_episodes(active, source, accel, path), [slice(5, 15)])
+
+
+class TestReplaySubMaster(unittest.TestCase):
+  def test_updated_is_a_stamp_that_differs_from_the_previous_rows(self):
+    stamps = {"carState": 10, "radarState": 20}
+    first = ReplaySubMaster({}, stamps, 30)
+    self.assertTrue(all(first.updated.values()))
+    nxt = ReplaySubMaster({}, {"carState": 11, "radarState": 20}, 31, stamps)
+    self.assertTrue(nxt.updated["carState"])
+    self.assertFalse(nxt.updated["radarState"])
+
+  def test_valid_comes_from_the_event_not_its_presence(self):
+    sm = ReplaySubMaster({"vehicleParameters": SimpleNamespace(valid=False)}, {"vehicleParameters": 10}, 10)
+    self.assertFalse(sm.valid["vehicleParameters"])
+    self.assertFalse(sm.valid["carState"])
+
+  def test_the_replay_loop_hands_each_row_its_predecessors_stamps(self):
+    seen = []
+
+    class Planner:
+      output_a_target = 0.0
+
+      def __init__(self, *a, **k):
+        pass
+
+      def update(self, sm):
+        seen.append(dict(sm.updated))
+
+    messages = {"carControl": SimpleNamespace(valid=True, carControl=SimpleNamespace(longActive=False))}
+
+    class Reader:
+      def __init__(self, data):
+        pass
+
+      def rows(self):
+        return iter([(1, messages, {"radarState": 5}, None), (2, messages, {"radarState": 5}, None), (3, messages, {"radarState": 6}, None)])
+
+    with (
+      mock.patch.object(lab_planner, "decode_car_params", return_value=None),
+      mock.patch.object(lab_planner, "replay_params", return_value=None),
+      mock.patch.object(lab_planner, "MoonpilotLongitudinalPlanner", Planner),
+      mock.patch.object(lab_planner, "ExtractReader", Reader),
+    ):
+      lab_planner.replay("route", {"cp": np.zeros(1, dtype=np.uint8)})
+    self.assertEqual([u["radarState"] for u in seen], [True, False, True])
+
+
+class TestFlyLagged(unittest.TestCase):
+  def test_the_gap_integrates_the_trapezoid_of_both_speeds(self):
+    r = _fly_lagged(20.0, 90.0, 60.0, 22.0, lambda t, v: 0.3, 3.0)
+    v, vl, gap = r["v"], r["v_lead"], r["gap"]
+    expected = (0.5 * (vl[:-1] + vl[1:]) - 0.5 * (v[:-1] + v[1:])) * DT_MDL
+    np.testing.assert_allclose(np.diff(gap), expected, atol=1e-9)
+
+
+class TestDriverRows(unittest.TestCase):
+  def test_flight_accel_is_smoothed_like_the_drivers(self):
+    a = np.tile([0.0, 1.0], 150)
+    n = len(a)
+    f = {"a": a, "gap": np.full(n, 20.0), "v": np.full(n, 10.0), "cmd": np.zeros(n), "pressing": np.zeros(n)}
+    row = _stretch_rows([f])[0]
+    smooth = moving_mean(a, 10)
+    self.assertAlmostEqual(row[0], np.percentile(smooth, 90))
+    self.assertAlmostEqual(row[1], np.percentile(smooth, 99))
+    self.assertAlmostEqual(row[5], np.percentile(smooth, 1))
+    self.assertLess(row[0], 0.6)  # the raw p90 is 1.0
+
+  def test_a_timestamp_gap_ends_a_following_stretch(self):
+    n = 1300
+    d = {
+      "t": np.arange(n) * DT_MDL, "route_id": np.zeros(n), "manual": np.ones(n), "lead": np.ones(n), "lead_radar": np.ones(n),
+      "v": np.full(n, 10.0), "gap": np.full(n, 20.0), "v_lead": np.full(n, 10.0), "a": np.zeros(n),
+    }
+    self.assertEqual(len(_follow_stretches(d, None)[0]), 2)
+    d["t"][700:] += 10.0  # the log skipped 10 s
+    self.assertEqual(len(_follow_stretches(d, None)[0]), 1)
+
+  def test_ego_lane_lines_are_the_middle_two_probabilities(self):
+    self.assertEqual(_ego_line_probs([0.1, 0.9, 0.8, 0.2]), (0.9, 0.8))
+    self.assertTrue(all(math.isnan(x) for x in _ego_line_probs([0.1, 0.9])))
+
+
+class TestLaunchAskCheck(unittest.TestCase):
+  def _ask(self, release, ask):
+    launch = {"keep": [0, 1, 2, 3, 4], "gap": np.full(5, 5.0), "x": np.full((5, 4), release), "ask": np.full(5, ask)}
+    return next(ok for n, ok, _ in _scorecard_checks({"s": {"launches": launch}}, []) if n == "s launch ask")
+
+  def test_a_non_finite_release_or_ask_is_skipped_not_passed(self):
+    self.assertIs(self._ask(2.0, 2.2), True)
+    self.assertIs(self._ask(2.0, 3.0), False)
+    self.assertIsNone(self._ask(math.inf, 2.2))
+    self.assertIsNone(self._ask(2.0, math.inf))
+    self.assertIsNone(self._ask(math.nan, 2.2))
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ from moonpilot.lead import (
   lead_in_path_prob,
   lead_yaw_rel,
   normalize_lead,
+  LeadSlot,
+  nearest_lead_in_path,
 )
 from moonpilot.longitudinal import MOONPILOT_OUT_OF_PATH_ENTER, MOONPILOT_OUT_OF_PATH_LEAVE
 from moonpilot.tests.fakes import params
@@ -353,6 +355,23 @@ class TestLeadAccelEstimator(unittest.TestCase):
     self.assertEqual(self._accel(estimator, frames=MOONPILOT_LEAD_ACCEL_MIN_SAMPLES - 1, v0=20.0 - step, a_lead=-9.9), -9.9)
     self.assertAlmostEqual(self._accel(estimator, frames=1, v0=20.0 - 3 * step, a_lead=-9.9), -3.0, delta=0.01)
 
+  def test_real_times_recover_the_slope_across_a_skipped_frame(self):
+    """Planner polls that miss a radar frame leave a 0.10 s gap in the window; fitted on nominal spacing the slope is
+    stretched, on the frames' own times it is the lead's."""
+    frames = [i for i in range(MOONPILOT_LEAD_ACCEL_WINDOW) if i != 7]
+    real, nominal = LeadAccelEstimator(), LeadAccelEstimator()
+    for i in frames:
+      lead_i = FusedLead(35.0, 0.0, v_lead=20.0 - 3.0 * i * DT_MDL, radar=True)
+      a_real, a_nominal = real.update(lead_i, t=100.0 + i * DT_MDL)[0], nominal.update(lead_i)[0]
+    self.assertAlmostEqual(a_real, -3.0, places=6)
+    self.assertGreater(abs(a_nominal + 3.0), 0.1)
+
+  def test_regular_times_are_the_nominal_estimate(self):
+    timed, bare = LeadAccelEstimator(), LeadAccelEstimator()
+    for i in range(MOONPILOT_LEAD_ACCEL_WINDOW + 5):
+      lead_i = FusedLead(35.0, 0.0, v_lead=20.0 - 3.0 * i * DT_MDL + 0.05 * (i % 3), radar=True)
+      self.assertAlmostEqual(timed.update(lead_i, t=7.0 + i * DT_MDL)[0], bare.update(lead_i)[0], places=9)
+
 
 class TestNormalizeLead(unittest.TestCase):
   def test_anchors_index_zero_to_fused_lead(self):
@@ -464,6 +483,39 @@ class TestNormalizeLead(unittest.TestCase):
     no_path = normalize_lead(0, ModelLead(x=[41.52], y=[-0.5]), None, [], [], _filter(), _prob_filter())
     assert not no_path["present"]
 
+  def test_a_non_finite_model_publishes_the_slot_empty(self):
+    for field in ("yStd", "x", "y"):
+      model = ModelLead(x=[41.52, 61.52, 81.52], y=[-0.5, -0.6, -0.7])
+      getattr(model, field)[1] = float("nan")
+      for fused in (None, FusedLead(40.0, 0.5)):
+        out = normalize_lead(0, model, fused, STRAIGHT_PATH_X, STRAIGHT_PATH_Y, _filter(0.3), _prob_filter())
+        assert not out["present"], field
+        self.assertEqual((out["source"], out["inPath"], out["inPathProb"]), ("none", 1.0, []))
+
+
+class TestLeadSlot(unittest.TestCase):
+  """The published inPath across frames: `_empty` reset the filter on every present frame, so it never fell below ~0.95."""
+  PATH_X, PATH_Y = list(np.linspace(0.0, 200.0, 41)), [0.0] * 41
+
+  def _run(self, model_y, seconds):
+    slot_ = LeadSlot(0)
+    model = ModelLead(x=[41.52 + 20.0 * i for i in range(6)], y=[model_y] * 6)
+    return [slot_.normalize(model, None, self.PATH_X, self.PATH_Y)["inPath"] for _ in range(round(seconds / DT_MDL))]
+
+  def test_a_lead_off_the_path_decays(self):
+    self.assertLess(self._run(3.5, 3.0)[-1], 0.10)
+
+  def test_a_centered_lead_stays_in_path(self):
+    self.assertEqual(set(self._run(0.0, 3.0)), {1.0})
+
+  def test_an_empty_slot_resets_the_filter(self):
+    slot_ = LeadSlot(0)
+    model = ModelLead(x=[41.52 + 20.0 * i for i in range(6)], y=[3.5] * 6)
+    for _ in range(60):
+      slot_.normalize(model, None, self.PATH_X, self.PATH_Y)
+    slot_.normalize(None, None, self.PATH_X, self.PATH_Y)
+    self.assertEqual(slot_.in_path_filter.x, 1.0)
+
 
 class TestLeadYawRel(unittest.TestCase):
   def test_straight_lead_has_no_heading(self):
@@ -564,6 +616,21 @@ class TestLeadInPath(unittest.TestCase):
     settled = lead_in_path(list(LEAD_T), self.FAR_X, y, y_std, self.FAR_PATH_X, self.FAR_PATH_Y, _filter(0.0))
     self.assertAlmostEqual(settled, float(np.mean(probs)), places=9)
 
+  def test_samples_beyond_the_path_carry_no_evidence(self):
+    """`np.interp` holds the path's last y past its end, so a short path (13.5 m at low speed) made the heading offset
+    the reference for every sample out to 100 m. Those samples read 1.0 and are left out of the mean."""
+    short_x = list(np.linspace(0.0, 10.0, 11))
+    wire = _wire(4.0)
+    wire.update(ego_path_x=short_x, ego_path_y=[0.0] * 11)
+    self.assertEqual(lead_in_path_prob([30.0, 80.0], [4.0, 4.0], [0.2, 0.2], short_x, [0.0] * 11), [1.0, 1.0])
+    self.assertEqual(lead_in_path(**wire, filt=_filter(0.0)), 1.0)  # nothing left to judge: raw 1.0
+
+    # Only the samples on the path vote: the lead's 30..40 m (t 0..1 s) are 4 m off a 45 m path, the rest are beyond it.
+    wire.update(ego_path_x=list(np.linspace(0.0, 45.0, 46)), ego_path_y=[0.0] * 46)
+    inside = np.interp(MOONPILOT_INPATH_GRID, LEAD_T, wire["x"]) <= 45.0
+    assert 0 < inside.sum() < inside.size
+    self.assertLess(lead_in_path(**wire, filt=_filter(0.0)), 1e-6)
+
 
 
 class TestLeadDangerFactor(unittest.TestCase):
@@ -593,6 +660,11 @@ class TestLeadDangerFactor(unittest.TestCase):
   def test_out_of_path_lead_relaxes_the_constraint(self):
     sm = SubMaster({}, moonpilot_leads=[slot(0.0)])
     assert lead_danger_factor(sm, params(), 0.75) == MOONPILOT_OUT_OF_PATH_DANGER
+
+  def test_a_non_finite_in_path_is_the_default(self):
+    sm = SubMaster({}, moonpilot_leads=[slot(float("nan"))])
+    assert lead_danger_factor(sm, params(), 0.75) == 0.75
+    assert nearest_lead_in_path(sm) == 1.0
 
 
 class TestPlannerSeam(unittest.TestCase):

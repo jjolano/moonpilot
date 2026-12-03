@@ -38,7 +38,7 @@ from moonpilot.longitudinal import (
 )
 
 EXTRACT_VERSION = 2
-LATCH_VERSION = 1
+LATCH_VERSION = 2
 N_PATH, N_LEAD = 33, 6  # modelV2.position's grid; a leadd slot's native t grid
 # The grid the logged drives' leadd evaluated (`MOONPILOT_INPATH_HORIZON` was 4 s on every one): pinned here rather than imported,
 # so the counterfactual stays a replay of those drives after the shipped horizon changes. The cached latch is code-dependent, so
@@ -118,9 +118,13 @@ def _latch_build(_segs, root, route):
   out = []
   with _replay_env(route, root) as clock:
     planner = MoonpilotLongitudinalPlanner(cp)
+    prev_stamps = None
     for mono, messages, stamps, _ in reader.rows():
       clock.now_ns = mono
-      out.append((planner.time_gap(lab_planner.ReplaySubMaster(messages, stamps, mono)), planner.lead_leaving))
+      out.append((planner.time_gap(lab_planner.ReplaySubMaster(messages, stamps, mono, prev_stamps)), planner.lead_leaving))
+      prev_stamps = stamps
+  t_follow, leaving = zip(*out, strict=True)
+  return {"t_follow": np.asarray(t_follow, dtype=np.float64), "leaving": np.asarray(leaving, dtype=bool)}
 
 
 def latch(route, root=DEFAULT_ROOT):
@@ -157,8 +161,10 @@ def offset(d):
 _erf = np.frompyfunc(math.erf, 1, 1)
 
 
-def grid(d, rows):
-  """Leadd's 0.25 s grid samples for `rows`: lead x, lead y (left-positive), yStd, and the ego path's y at x (left-positive)."""
+def grid(d, rows, beyond="exclude"):
+  """Leadd's 0.25 s grid samples for `rows`: lead x, lead y (left-positive), yStd, and the ego path's y at x (left-positive).
+  A sample whose x lies outside the model's path carries no evidence: its path y is NaN (`raw_in_path` skips it), as the shipped
+  leadd does. `beyond="clamp"` holds the path's end value instead, which is what the logged drives' leadd computed."""
   n = len(DRIVE_GRID)
   x, y, s, p = (np.zeros((len(rows), n)) for _ in range(4))
   for k, i in enumerate(rows):
@@ -168,17 +174,22 @@ def grid(d, rows):
     y[k] = np.interp(DRIVE_GRID, t, d["ly"][i][m])
     s[k] = np.interp(DRIVE_GRID, t, d["lystd"][i][m])
     p[k] = -np.interp(x[k], d["px"][i], d["py"][i])
+    if beyond == "exclude":
+      p[k][(x[k] < d["px"][i][0]) | (x[k] > d["px"][i][-1])] = np.nan
   return x, y, s, p
 
 
 def raw_in_path(y, s, path, half_width=MOONPILOT_PATH_HALF_WIDTH, weights="inverse variance", std_floor=MOONPILOT_INPATH_YSTD_FLOOR):
   """`lead_in_path` before its filter, on `grid`'s arrays: the Gaussian-in-corridor probability per sample (true std), then the
-  mean weighted by 1/max(yStd, std_floor)^2 (or uniform). The defaults are the shipped code; `std_floor=0` is the drives'."""
+  mean weighted by 1/max(yStd, std_floor)^2 (or uniform). The defaults are the shipped code; `std_floor=0` is the drives'.
+  Samples with a NaN `path` (beyond the model's path) are left out; a row with none left is 1.0."""
   s = np.maximum(s, MOONPILOT_MIN_Y_STD)
   dy, scale = y - path, math.sqrt(2.0) * s
   p = 0.5 * ((_erf((half_width - dy) / scale) + _erf((half_width + dy) / scale)).astype(float))
   w = 1.0 / np.maximum(s, std_floor) ** 2 if weights == "inverse variance" else np.ones_like(s)
-  return (p * w).sum(1) / w.sum(1)
+  w = np.where(np.isfinite(path), w, 0.0)
+  total = w.sum(1)
+  return np.where(total > 0, (np.nan_to_num(p) * w).sum(1) / np.where(total > 0, total, 1.0), 1.0)
 
 
 def emulate_t_follow(raw, d, vision, in_path_rc=MOONPILOT_INPATH_RC):
@@ -192,9 +203,9 @@ def emulate_t_follow(raw, d, vision, in_path_rc=MOONPILOT_INPATH_RC):
   for i in range(n):
     if d["route"][i] != prev_route:
       x, latched, cur, prev_route = 1.0, False, None, d["route"][i]
-    if not d["mp_present"][i]:
+    if not (d["mp_present"][i] and vision[i]):
       x = 1.0
-    elif vision[i]:
+    else:
       x = raw[i] if raw[i] > x else x + alpha * (raw[i] - x)
     in_path = x if d["mp_present"][i] and d["mp_source"][i] == 1 else 1.0
     base = d["base"][i]
@@ -288,7 +299,7 @@ def _causes(d):
     z = np.abs(dy) / np.maximum(s, MOONPILOT_MIN_Y_STD)
     spread = f"dy med {np.median(dy):6.2f} |dy| p90 {np.percentile(np.abs(dy), 90):5.2f}  yStd med {np.median(s):5.2f} p10 {np.percentile(s, 10):5.2f}"
     print(f"  t={2 * k:2d} s  {spread}  |dy|/yStd med {np.median(z):5.1f}")
-  _, y, s, p = grid(d, rows)
+  _, y, s, p = grid(d, rows, "clamp")  # beyond-path samples held, as the drives' leadd did
   s_c = np.maximum(s, MOONPILOT_MIN_Y_STD)
   w = 1.0 / s_c**2
   w /= w.sum(1, keepdims=True)
@@ -309,11 +320,11 @@ def _causes(d):
   drift = np.abs(p[:, -1] - p[:, 0])
   print(f" ego path y at the lead's 4 s position minus at its position now: |.| med {np.median(drift):.2f} p90 {np.percentile(drift, 90):.2f} m")
   print("\n counterfactual raw inPath (before leadd's filter): fraction of frames below the latch's ENTER/LEAVE, in-lane then adjacent")
-  ya, sa, pa = grid(d, adj)[1:]
+  ya, sa, pa = grid(d, adj, "clamp")[1:]
   hold_p = lambda p_: np.repeat(p_[:, :1], p_.shape[1], axis=1)  # noqa: E731
   hold_y = lambda y_: np.repeat(y_[:, :1], y_.shape[1], axis=1)  # noqa: E731
   variants = {
-    "shipped (floored weights)": lambda y_, s_, p_: raw_in_path(y_, s_, p_),
+    "floored weights": lambda y_, s_, p_: raw_in_path(y_, s_, p_),
     "no floor (the drives)": lambda y_, s_, p_: raw_in_path(y_, s_, p_, std_floor=0.0),
     "uniform weights": lambda y_, s_, p_: raw_in_path(y_, s_, p_, weights="uniform"),
     "no floor, horizon 2 s": lambda y_, s_, p_: raw_in_path(y_[:, :9], s_[:, :9], p_[:, :9], std_floor=0.0),
@@ -334,11 +345,12 @@ def _causes(d):
     print(f"  {name:31s} " + " | ".join(cells))
 
 
-def _emulate(d, floor, horizon=4.0):
-  """leadd's filter and the planner's latch over every frame with a vision slot, at a weight floor and horizon: (t_follow, latched)."""
+def _emulate(d, floor, horizon=4.0, beyond="exclude"):
+  """leadd's filter and the planner's latch over every frame with a vision slot, at a weight floor and horizon: (t_follow, latched).
+  `beyond` is `grid`'s: "exclude" is the shipped leadd, "clamp" the logged drives'."""
   vision = (d["mp_present"] > 0) & (d["mp_source"] == 1)
   rows = np.flatnonzero(vision)
-  y, s, p = grid(d, rows)[1:]
+  y, s, p = grid(d, rows, beyond)[1:]
   n = int(round(horizon / 0.25)) + 1
   raw = np.ones(len(d["t"]))
   raw[rows] = raw_in_path(y[:, :n], s[:, :n], p[:, :n], std_floor=floor)
@@ -348,8 +360,11 @@ def _emulate(d, floor, horizon=4.0):
 def _fix(d):
   """The shipped weighting through leadd's filter and the planner's latch, against the drives' (no floor); and what a shorter horizon would add."""
   floor = MOONPILOT_INPATH_YSTD_FLOOR
-  cases = (("logged: no floor, 4 s", 0.0, 4.0), ("shipped: floor, 4 s", floor, 4.0), ("no floor, 2 s", 0.0, 2.0), ("floor, 2 s", floor, 2.0))
-  results = {label: _emulate(d, floor, horizon) for label, floor, horizon in cases}
+  cases = (  # the drives' leadd held a path's end value for samples beyond it; the shipped one drops them
+    ("logged: no floor, 4 s", 0.0, 4.0, "clamp"), ("shipped: floor, 4 s", floor, 4.0, "exclude"),
+    ("no floor, 2 s", 0.0, 2.0, "clamp"), ("floor, 2 s", floor, 2.0, "exclude"),
+  )
+  results = {label: _emulate(d, f, horizon, beyond) for label, f, horizon, beyond in cases}
   tf, leaving = results["logged: no floor, 4 s"]
   print("\nleadd's filter + the planner's latch and slew emulated over every frame, by weighting and horizon")
   differ, worst = int(np.sum(leaving != d["leaving"])), np.max(np.abs(tf - d["t_follow"]))

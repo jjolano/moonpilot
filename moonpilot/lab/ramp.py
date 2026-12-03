@@ -23,8 +23,8 @@ def _rest_launches(t, v, ok, group, dt, n):
   out = []
   for r in runs(ok & (v < 0.1)):
     j = r.stop
-    if (r.stop - r.start >= round(1.0 / dt) and j + n <= len(v) and ok[j:j + n].all() and (group[j:j + n] == group[j]).all()
-        and np.all(np.diff(t[j - 1:j + n]) < 1.5 * dt)):
+    if (r.stop - r.start >= round(1.0 / dt) and j < len(v) and ok[j] and v[j] >= 0.1 and j + n <= len(v) and ok[j:j + n].all()
+        and (group[j:j + n] == group[j]).all() and np.all(np.diff(t[j - 1:j + n]) < 1.5 * dt)):
       out.append(j)
   return out
 

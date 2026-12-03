@@ -6,8 +6,9 @@ from pathlib import Path
 
 from openpilot.common.params import ParamKeyType, Params
 
-from moonpilot.features import FEATURES, GROUPS, car_reason, choice, enabled, in_force, missing_modules, value, wanted
+from moonpilot.features import FEATURES, GROUPS, STEER_DAMPING, car_reason, choice, enabled, in_force, missing_modules, value, wanted
 from moonpilot.tests.fakes import ABSENT, PRESENT, feature as make_feature, params
+from moonpilot.tests.harness import custom_car_params
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -98,6 +99,12 @@ class TestGate(unittest.TestCase):
     self.assertFalse(in_force(feature, params(True), "other"))
     self.assertFalse(in_force(feature, params(False), "fits"))
     self.assertEqual(car_reason(feature, "other"), "not this car")
+
+  def test_curve_damping_needs_a_signed_steering_rate(self):
+    """Only Hyundai/Kia/Genesis publish the rate as a magnitude (hyundai_can.dbc SAS_Speed, hyundai_canfd.dbc STEERING_RATE)."""
+    for brand, reason in (("hyundai", "needs a signed steering rate"), ("toyota", None), ("honda", None), ("gm", None)):
+      with self.subTest(brand=brand):
+        self.assertEqual(car_reason(STEER_DAMPING, custom_car_params(brand=brand)), reason)
 
   def test_no_carparams_yet_is_not_a_verdict_on_the_car(self):
     for feature in FEATURES:

@@ -27,6 +27,7 @@ The delay estimate, lead law, and measured behavior are described in ``moonpilot
 """
 
 from typing import Any, NamedTuple
+import copy
 import math
 import time
 from types import SimpleNamespace
@@ -59,8 +60,7 @@ from moonpilot.curve import (
   lat_accel_hold,
   predicted_lat_accel,
 )
-from moonpilot.pose import read_ego_pose
-from moonpilot.corridor import RollingCorridor, squeeze_accel
+from moonpilot.corridor import RollingCorridor
 from moonpilot.brake_band import MOONPILOT_BRAKE_BAND_FLOOR, BrakeBand, hold_timer
 from moonpilot.engine_coast import engine_floor
 from moonpilot.features import (BRAKE_BAND, COAST_GRADE, CURVE_SPEED, EXPERIMENTAL_MODE, HANDBACK_EASE, LEAD_LATERAL, LONGITUDINAL, MODEL_BRAKING,
@@ -89,6 +89,7 @@ class Lead(NamedTuple):
   a_lead: float
   a_lead_tau: float
   a_slow: float
+  t_follow: float | None = None  # this lead's own time gap; None leaves `policy`'s one `t_follow`
 
 
 class LeadState(NamedTuple):
@@ -98,6 +99,7 @@ class LeadState(NamedTuple):
   a_lead: float
   sustain: float
   a_slow: float
+  t_follow: float | None = None
 
 
 class PlannerFeatures(NamedTuple):
@@ -167,7 +169,8 @@ MOONPILOT_MIN_SLACK = 1.0  # m; lower bound on floor slack
 # The anchor moves toward `MOONPILOT_STOP_REST` as ego speed falls; above 4 m/s it is
 # `MOONPILOT_STOP_DISTANCE`.
 MOONPILOT_STOP_TAPER_T = 0.2
-# Additional age for radar leads, learned by `moonpilot/radar_latency.py` per car.
+# A radar lead's range is older than its message by `CP.radarDelay` (radard aligns only `vLead` by it) plus the residual
+# `moonpilot/radar_latency.py` learns per car.
 MOONPILOT_LEAD_PREVIEW_T = 0.5  # s of a braking lead's accel credited into the floor's lead speed
 # The floor credits a braking lead's measured deceleration over this preview.
 MOONPILOT_LEAD_BRAKE_SUSTAIN_T = 2.0  # s; minimum braking horizon used by `stopping_decel`
@@ -209,8 +212,8 @@ MOONPILOT_A_TOTAL_MAX_V = [2.0, 1.7, 1.7, 3.2]  # m/s^2
 MOONPILOT_COAST_BAND = 1.5  # m/s; allowed set-speed drift on a grade, above on a descent and below on a climb
 MOONPILOT_COAST_GRADE_MIN = 0.4  # m/s^2; minimum road term (`accel_coast - coast_accel(0.0)`) before this applies
 # Only high-grade roads exceed the application threshold.
-MOONPILOT_COAST_ACCEL_MAX = 1.0  # m/s^2; bound on the coast command for garbage pitch and the ACCEL_MAX sentinel
-# Both bad pose input and the missing-pose sentinel must not turn into an unbounded coast command.
+MOONPILOT_COAST_ACCEL_MAX = 1.0  # m/s^2; bound on the coast command for garbage pitch
+# Bad pose input must not turn into an unbounded coast command; a missing pose is the level road's coast, `MOONPILOT_COAST_FLAT_ACCEL`.
 MOONPILOT_COAST_RECOVERY_ACCEL = 0.15  # m/s^2; positive-ask cap just past the climb band edge
 # After gas-led control, cap positive acceleration and rebuild the cap gradually.
 MOONPILOT_HANDBACK_A = 0.3  # m/s^2
@@ -462,22 +465,46 @@ def lead_accel_estimate(a_lead: float) -> float:
   return min(max(float(a_lead), MOONPILOT_A_LEAD_MIN), MOONPILOT_A_LEAD_MAX)
 
 
+def _lead_motion(v0, a0, c, hold, s) -> tuple[float, float]:
+  """Unclamped (speed, travel) of a lead that holds `a0` for `hold`, then follows a0·exp(-c²u²) for `s`: the closed form
+  of that integral, v by erf and x by ∫erf(cu)du = s·erf(cs) + (exp(-c²s²) - 1)/(c√π)."""
+  v1 = v0 + a0 * hold
+  x1 = (v0 + 0.5 * a0 * hold) * hold
+  cs = c * s
+  if cs < 1e-6:  # no decay worth the erf: constant acceleration (series error ~ (cs)^2)
+    return v1 + a0 * s, x1 + (v1 + 0.5 * a0 * s) * s
+  k = a0 * math.sqrt(math.pi) / (2.0 * c)
+  return v1 + k * math.erf(cs), x1 + v1 * s + k * (s * math.erf(cs) + math.expm1(-cs * cs) / (c * math.sqrt(math.pi)))
+
+
 def lead_state_at(lead, t, x_ego, a_lead, a_lead_tau, t_decay=None) -> tuple[float, float, float]:
   """Project a lead from its current gap, speed and estimated acceleration.
 
-  Acceleration decays using radard's model, and travel integrates the clamped speed so a lead that
-  stops during the horizon travels only its stopping distance.
+  The acceleration holds over the age part of `t` (`t - t_decay`), then decays on radard's model,
+  `a·exp(-tau·s²/2)`, over `t_decay`; speed and travel are that integral in closed form. Travel
+  integrates the clamped speed, so a lead that stops during the horizon travels only its stopping distance.
   """
-  a_lead = lead_accel_estimate(a_lead)
-  a_traj = a_lead * math.exp(-a_lead_tau * (t if t_decay is None else t_decay) ** 2 / 2.0)
-  a_avg = 0.5 * (a_lead + a_traj)
-  v_lead = max(0.0, float(lead.vLead))
-  v_end = v_lead + a_avg * t
+  a0 = lead_accel_estimate(a_lead)
+  decay = t if t_decay is None else t_decay
+  tau = max(float(a_lead_tau), 0.0)
+  a_traj = a0 * math.exp(-tau * decay**2 / 2.0)
+  s_end = min(decay, t)
+  hold = t - s_end
+  v0 = max(0.0, float(lead.vLead))
+  c = math.sqrt(tau / 2.0)
+  v_end, x_lead = _lead_motion(v0, a0, c, hold, s_end)
   if v_end > 0.0:
-    x_lead = 0.5 * (v_lead + v_end) * t
-  else:  # stopped inside t: its own stopping distance at that average decel
-    x_lead, v_end = (v_lead**2 / (-2.0 * a_avg) if a_avg < 0.0 else 0.0), 0.0
-  return max(0.0, lead.dRel + x_lead - x_ego), v_end, a_traj
+    return max(0.0, lead.dRel + x_lead - x_ego), v_end, a_traj
+  # Stopped inside the horizon. Speed is monotone (the accel keeps its sign), so the rest point is one root.
+  if v0 + a0 * hold <= 0.0:
+    x_lead = v0 * v0 / (-2.0 * a0) if a0 < 0.0 else 0.0
+  else:
+    lo, hi = 0.0, s_end
+    for _ in range(40):
+      mid = 0.5 * (lo + hi)
+      lo, hi = (mid, hi) if _lead_motion(v0, a0, c, hold, mid)[0] > 0.0 else (lo, mid)
+    x_lead = _lead_motion(v0, a0, c, hold, lo)[1]
+  return max(0.0, lead.dRel + x_lead - x_ego), 0.0, a_traj
 
 
 def required_decel(v_ego, gap, v_lead, a_lead=0.0) -> float:
@@ -516,6 +543,11 @@ def model_release(v_ego, lead_present: bool = False) -> float:
   return float(np.interp(v_ego, [MOONPILOT_CREEP_SPEED, MOONPILOT_MODEL_STOP_SPEED], [MOONPILOT_MODEL_STOP_RELEASE, held]))
 
 
+def _lead_t_follow(extra, default):
+  """A lead's own time gap: the optional third entry after `(sustain, a_slow)`, else the call's one `t_follow`."""
+  return default if len(extra) < 3 or extra[2] is None else extra[2]
+
+
 def policy(
   v_ego,
   leads,
@@ -538,9 +570,9 @@ def policy(
 ):
   """Return the minimum policy candidate and its source.
 
-  Each lead is `(source, gap, v_lead, a_lead[, sustain])`. Curve and corridor terms are minima in
-  the cruise slot; `model_weight` blends an admitted model candidate from the other candidates'
-  minimum toward its raw ask.
+  Each lead is `(source, gap, v_lead, a_lead[, sustain, a_slow, t_follow])`; one without its own `t_follow` takes the
+  call's. Curve and corridor terms are minima in the cruise slot; `model_weight` blends an admitted model candidate from
+  the other candidates' minimum toward its raw ask.
   """
   a_curve = min(curve_accel(v_ego, x_ego, curve), lat_accel_hold(v_ego, v_hold), squeeze, exit_cap)
   a_cruise_raw = cruise_accel(v_ego, v_cruise, e2e, steer_angle_deg, CP, accel_coast, allow_throttle, coast_band, err_bp)
@@ -548,10 +580,10 @@ def policy(
   slow = float(np.interp(v_ego, MOONPILOT_LADDER_V_BP, MOONPILOT_SLOW_ACCEL_V))
   if a_cruise > slow and v_cruise > v_ego:
     a_open = a_cruise
-    for _, gap, v_lead, a_lead, *_ in leads:
+    for _, gap, v_lead, a_lead, *extra in leads:
       if v_lead >= v_cruise or a_lead >= MOONPILOT_FAST_CRAWL:
         continue
-      target = max(MOONPILOT_STOP_DISTANCE, t_follow * max(v_ego, v_lead))
+      target = max(MOONPILOT_STOP_DISTANCE, _lead_t_follow(extra, t_follow) * max(v_ego, v_lead))
       runway = gap - target
       closing_at_set = v_cruise - v_lead
       closing_now = v_ego - v_lead
@@ -562,7 +594,7 @@ def policy(
       if needed > 0.0:
         a_cruise = min(a_cruise, float(np.interp(runway, [needed, needed + target], [slow, a_open])))
   candidates = [(a_cruise, LongitudinalPlanSource.cruise)]
-  candidates += [(lead_accel(v_ego, gap, v_lead, a_lead, t_follow, *extra), source) for source, gap, v_lead, a_lead, *extra in leads]
+  candidates += [(lead_accel(v_ego, gap, v_lead, a_lead, _lead_t_follow(extra, t_follow), *extra[:2]), source) for source, gap, v_lead, a_lead, *extra in leads]
   if model_accel is not None:
     # Blended from where the other candidates are, so admission is not a step (see `model_weight`).
     rest = min(c[0] for c in candidates)
@@ -597,6 +629,7 @@ class MoonpilotLongitudinalPlanner:
     self.pitch_offset.restore(self.params)
     self.frames = 0
     self.lead_accel = (LeadAccelEstimator(dt), LeadAccelEstimator(dt))
+    self.lead_prev: list[tuple[float, float, float] | None] = [None, None]  # each slot's last estimate: what a reused radar frame repeats
     self.radar_latency = RadarLatencyEstimator()
     self.radar_latency.restore(self.params)
     # What persists, in this order: each one writes on its own evidence rule, so a drive that earned a block or a
@@ -640,8 +673,14 @@ class MoonpilotLongitudinalPlanner:
     for item in leads:
       age = self.lead_age(item.lead, lead_age)
       gap, v_lead, a_lead = lead_state_at(item.lead, t + age, x_ego + v_ego * age, item.a_lead, item.a_lead_tau, decay_t)
-      states.append(LeadState(item.source, gap, v_lead, a_lead, brake_sustain(item.a_lead), item.a_slow))
+      states.append(LeadState(item.source, gap, v_lead, a_lead, brake_sustain(item.a_lead), item.a_slow, item.t_follow))
     return states
+
+  def _band(self, band, a_cmd, v_band, v_cap, dt, urgent, e2e, steer_angle, accel_coast):
+    """The brake band's shaping of `a_cmd`, bounded by `cruise_cap`: the one place `update` and its rollout both shape."""
+    engine = engine_floor(self.CP, v_band)
+    shaped = band.update(a_cmd, v_band, dt, urgent=urgent, floor=engine if engine is not None else MOONPILOT_BRAKE_BAND_FLOOR)
+    return min(shaped, cruise_cap(v_cap, e2e, steer_angle, self.CP, accel_coast, self.allow_throttle))
 
   def update(self, sm):
     features = PlannerFeatures(
@@ -660,7 +699,7 @@ class MoonpilotLongitudinalPlanner:
     v_ego = max(CS.vEgo, 0.0)
     # Apply the rolling-window ego correction at the source so every term below uses it.
     # See `slam.ego_speed_correction` for its gates and pass-through behavior.
-    v_ego = max(0.0, v_ego + ego_speed_correction(sm, v_ego))
+    v_ego = max(0.0, v_ego + ego_speed_correction(sm, v_ego, self.clock.monotonic_ns()))
     a_ego = float(np.clip(CS.aEgo, ACCEL_MIN, ACCEL_MAX))
 
     v_cruise = min(CS.vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS
@@ -690,32 +729,19 @@ class MoonpilotLongitudinalPlanner:
       self.handback_cap = min(self.handback_cap + MOONPILOT_HANDBACK_JERK * self.dt, ACCEL_MAX)
     self.was_reset = reset_state
 
-    # Learn the chain's lag from the command that was in effect last frame (`output_a_target` is
-    # assigned at the end of this one) and the acceleration the car answered with. Gated to the frames
-    # where that command is what moves the car: when the planner resets, `output_a_target` *is*
-    # `a_ego` and carries no information about the chain, the car's own ACC owns acceleration outside
-    # `pid`, and a standstill, a pedal or a force-decel stop is not the policy either. Every other gate
-    # — excitation, recovery buffer, blocks — belongs to the estimator.
-    lag_valid = (
-      not reset_state
-      and sm['controlsState'].longControlState == LongCtrlState.pid
-      and v_ego > MOONPILOT_LAG_MIN_SPEED
-      and not CS.standstill
-      and not CS.brakePressed
-      and not CS.gasPressed
-      and not sm['controlsState'].forceDecel
-    )
-    self.long_lag.update(self.output_a_target, a_ego, lag_valid)
-    self.long_jerk.update(self.output_a_target, a_ego, self.long_lag.applied_delay(), lag_valid)
     jerk_scale = self.long_jerk.applied()
 
-    self.action_t = self.long_lag.applied_delay() + self.dt
-
-    pose_valid = len(sm['carControl'].orientationNED) == 3
-    pitch = float(sm['carControl'].orientationNED[1]) if pose_valid else 0.0
+    # `vehicleParameters.valid` carries deviceMotion's, and controlsd copies orientationNED whatever locationd says.
+    orientation = sm['carControl'].orientationNED
+    pose_valid = (len(orientation) == 3 and math.isfinite(orientation[1])
+                  and bool(getattr(sm, "valid", {}).get("vehicleParameters", True))
+                  and bool(getattr(sm, "valid", {}).get("carControl", True))
+                  and bool(getattr(sm, "alive", {}).get("carControl", True)))
+    pitch = float(orientation[1]) if pose_valid else 0.0
     # Learn the device-and-car pitch bias while driving; apply it to each grade term.
     self.pitch_offset.update(pitch, pose_valid and CS.vEgo > MOONPILOT_PITCH_MIN_SPEED and not CS.standstill)
-    accel_coast = coast_accel(pitch - self.pitch_offset.applied()) if pose_valid else ACCEL_MAX
+    # No pose is the level road, not an open throttle: `cruise_cap`'s throttle-denied coast must stay a ceiling.
+    accel_coast = coast_accel(pitch - self.pitch_offset.applied()) if pose_valid else MOONPILOT_COAST_FLAT_ACCEL
     coast_band = MOONPILOT_COAST_BAND if pose_valid and features.coast_grade else 0.0
     throttle_probs = sm['modelV2'].meta.disengagePredictions.gasPressProbs
     throttle_prob = throttle_probs[1] if len(throttle_probs) > 1 else 1.0
@@ -731,13 +757,21 @@ class MoonpilotLongitudinalPlanner:
       )
     self.allow_throttle = self.allow_throttle or v_ego <= MOONPILOT_MIN_ALLOW_THROTTLE_SPEED
 
-    # The radar lead's own sensor latency, learned from near-rest frames: one call per radarState slot, ticked
-    # every frame so an absent or replaced lead resets its window.
-    self.radar_latency.update(sm['radarState'].leadOne, a_ego)
-    self.radar_latency.update(sm['radarState'].leadTwo, a_ego)
+    # `radarState` is one message per radard frame but plannerd ticks on the model: a tick that reuses the frame must
+    # not feed a radar-sampled estimator the same sample twice.
+    log_mono = getattr(sm, 'logMonoTime', None) or {}
+    model_mono = log_mono.get('modelV2')
+    radar_mono = log_mono.get('radarState')
+    radar_new = getattr(sm, "updated", {}).get("radarState", True)
+    radar = sm['radarState']
+    radar_t = radar_mono * 1e-9 if radar_mono else None
+    # The radar lead's own sensor latency, learned from near-rest frames, on raw `aEgo`.
+    if radar_new:
+      self.radar_latency.update((radar.leadOne, radar.leadTwo), CS.aEgo)
 
     steer_angle = CS.steeringAngleDeg - sm['vehicleParameters'].angleOffsetDeg
     t_follow = self.time_gap(sm, features.lead_lateral)
+    base_gap = self._base_gap(sm)
     err_bp = self._err_bp(sm)
     e2e = features.experimental_mode
     # The model's stop hold yields to a departing leadOne once the model asks to go, but only a hold made behind a lead.
@@ -781,7 +815,11 @@ class MoonpilotLongitudinalPlanner:
       and CS.vEgo > MOONPILOT_CURVE_BIAS_MIN_SPEED
       and tracking_valid
     )
-    self.lat_bias.update(predicted_lat_accel(sm['modelV2']), measured_curvature * CS.vEgo**2, bias_valid)
+    capture_time = sm['modelV2'].timestampEof * 1e-9
+    capture_t = capture_time if math.isfinite(capture_time) and capture_time > 0.0 else None
+    car_mono = log_mono.get('carState')
+    measured_t = car_mono * 1e-9 if car_mono and math.isfinite(car_mono) else None
+    self.lat_bias.update(predicted_lat_accel(sm['modelV2']), measured_curvature * CS.vEgo**2, bias_valid, capture_t, measured_t)
     scale = self.lat_bias.applied()
     v_hold = math.inf
     if curve_allowed:
@@ -789,14 +827,20 @@ class MoonpilotLongitudinalPlanner:
       v_hold = hold_speed(measured_curvature, CS.vEgo, budget, CS.standstill, vp.valid)
 
     leads = []
-    for estimator, (source, lead) in zip(
+    for i, (estimator, (source, lead), gap_t) in enumerate(zip(
       self.lead_accel,
-      ((LongitudinalPlanSource.lead0, sm['radarState'].leadOne), (LongitudinalPlanSource.lead1, sm['radarState'].leadTwo)),
+      ((LongitudinalPlanSource.lead0, radar.leadOne), (LongitudinalPlanSource.lead1, radar.leadTwo)),
+      (t_follow, base_gap),  # only lead0 takes `time_gap`'s out-of-path relaxation
       strict=True,
-    ):
-      a_lead, a_lead_tau = estimator.update(lead)  # every frame, present or not: that is what resets the window
+    )):
+      prev = self.lead_prev[i]
+      if radar_new or prev is None:
+        a_lead, a_lead_tau = estimator.update(lead, radar_t)  # every new frame, present or not: that is what resets the window
+        prev = (a_lead, a_lead_tau, estimator.a_slow)
+        self.lead_prev[i] = prev
+      a_lead, a_lead_tau, a_slow = prev
       if lead.present:
-        leads.append(Lead(source, lead, a_lead, a_lead_tau, estimator.a_slow))
+        leads.append(Lead(source, lead, a_lead, a_lead_tau, a_slow, gap_t))
     # FCW keeps both slots: dedupe only the planner candidates, not the warning inputs.
     fcw_leads = list(leads)
     if len(leads) == 2:
@@ -806,43 +850,30 @@ class MoonpilotLongitudinalPlanner:
         # slots, on two tracks of its own. One vehicle is one candidate: two noisy readings of it under
         # `min` hand the winning slot back and forth and the command pulses (route 00000400 seg 4).
         leads.pop()
-    leads += self._radar_hold(sm['radarState'].leadOne, leads, v_ego)
+    leads += self._radar_hold(sm['radarState'].leadOne, leads, v_ego, base_gap, radar_new)
 
     # Predict each input to the command's application time; compensate the radar message's age separately.
     # Missing timestamps leave the radar-age correction at zero.
-    log_mono = getattr(sm, 'logMonoTime', None) or {}
-    model_mono = log_mono.get('modelV2')
-    radar_mono = log_mono.get('radarState')
     lead_age = max(0.0, (model_mono - radar_mono) / 1e9) if model_mono and radar_mono else 0.0
 
     # Re-reference the model path to this tick; the path-age bounds are in `curve.py`.
     path_age = 0.0
-    capture_time = sm['modelV2'].timestampEof * 1e-9
-    if math.isfinite(capture_time) and capture_time > 0.0:
+    if capture_t is not None:
       recv_time = getattr(sm, 'recv_time', None) or {}
       for stamp in (recv_time.get('modelV2'), (model_mono / 1e9) if model_mono else None):
         if stamp is None or not math.isfinite(stamp):
           continue
-        age = stamp - capture_time
+        age = stamp - capture_t
         if not 0.0 < age <= MOONPILOT_CURVE_PATH_CLOCK_SANITY:
           continue  # not this source's clock: the stamp-only read is the fallback
         path_age = age if age <= MOONPILOT_CURVE_PATH_MAX_AGE else 0.0
         break
     x_path = v_ego * path_age
     curve = curve_targets(sm['modelV2'], curve_allowed, vp.roll, scale, ahead=x_path)
-    # Pose history bridges edge dropouts; without a valid pose, use current road edges alone.
+    # Pose history bridges edge dropouts; without a valid pose, the corridor uses current road edges alone.
     squeeze = ACCEL_MAX
     if features.squeeze:
-      edges = sm['modelV2'].roadEdges
-      if len(edges) >= 2:
-        pose = read_ego_pose(moonpilot_state(sm), self.clock.monotonic_ns())
-        if pose is not None:
-          now = self.clock.monotonic()
-          self.corridor.push(now, pose, edges[0], edges[1])
-          squeeze = self.corridor.squeeze_accel(pose, ModelConstants.X_IDXS, x_ego=x_path)
-        else:
-          self.corridor.clear()
-          squeeze = squeeze_accel(edges[0], edges[1], ModelConstants.X_IDXS, x_ego=x_path)
+      squeeze = self.corridor.squeeze(sm['modelV2'], moonpilot_state(sm), self.clock.monotonic_ns(), x_path, v_ego)
 
     a_prev = float(self.output_a_target)
     if CS.standstill:
@@ -896,10 +927,9 @@ class MoonpilotLongitudinalPlanner:
     # slot's `min`: with throttle denied that is the coast accel, and nothing downstream enforces `allowThrottle`
     # — only `aTarget` reaches the car, so a raised ask there would be held on throttle while the model expects
     # the driver off the gas.
-    if not reset_state and features.brake_band and not e2e:
-      engine = engine_floor(self.CP, v_ego)
-      shaped = self.brake_band.update(a_cmd, v_ego, self.dt, urgent=braking_lead, floor=engine if engine is not None else MOONPILOT_BRAKE_BAND_FLOOR)
-      a_cmd = min(shaped, cruise_cap(v_pred, e2e, steer_angle, self.CP, accel_coast, self.allow_throttle))
+    shape_band = not reset_state and features.brake_band and not e2e
+    if shape_band:
+      a_cmd = self._band(self.brake_band, a_cmd, v_ego, v_pred, self.dt, braking_lead, e2e, steer_angle, accel_coast)
     else:
       self.brake_band.reset()
     braking = braking_lead
@@ -908,6 +938,24 @@ class MoonpilotLongitudinalPlanner:
     if not math.isfinite(a_target):
       # One guard, so that no input can latch a NaN into the command.
       a_target = 0.0
+
+    # Learn the chain's lag from the command just computed and the acceleration the car answers with in the same frame, so
+    # the pair is co-timed and the estimate is the command-to-response delay `action_t` adds `dt` to. Gated to the frames
+    # where the command is what moves the car: when the planner resets, the command *is* `a_ego` and carries no information
+    # about the chain, the car's own ACC owns acceleration outside `pid`, and a standstill, a pedal or a force-decel stop is
+    # not the policy either. Every other gate — excitation, recovery buffer, blocks — belongs to the estimator.
+    lag_valid = (
+      not reset_state
+      and sm['controlsState'].longControlState == LongCtrlState.pid
+      and v_ego > MOONPILOT_LAG_MIN_SPEED
+      and not CS.standstill
+      and not CS.brakePressed
+      and not CS.gasPressed
+      and not sm['controlsState'].forceDecel
+    )
+    self.long_lag.update(a_target, CS.aEgo, lag_valid)
+    self.long_jerk.update(a_target, CS.aEgo, self.long_lag.applied_delay(), lag_valid)
+    self.action_t = self.long_lag.applied_delay() + self.dt
 
     self.v_desired_trajectory, self.a_desired_trajectory = self._trajectory(
       v_ego,
@@ -930,6 +978,7 @@ class MoonpilotLongitudinalPlanner:
       handback_cap=self.handback_cap,
       err_bp=err_bp,
       model_weight=model_weight,
+      shape_band=shape_band,
     )
 
     self.j_desired_trajectory = np.gradient(self.a_desired_trajectory, MOONPILOT_CONTROL_T_IDX)
@@ -985,6 +1034,7 @@ class MoonpilotLongitudinalPlanner:
     err_bp=MOONPILOT_CRUISE_ERR_BP,
     model_weight=1.0,
     handback_cap=ACCEL_MAX,
+    shape_band: bool = False,
   ):
     """Roll the command's policy forward over the published horizon, accumulating ego travel in `x`.
 
@@ -994,6 +1044,7 @@ class MoonpilotLongitudinalPlanner:
     speeds = np.zeros(CONTROL_N)
     accels = np.zeros(CONTROL_N)
     v, a, x, t_prev = v_ego, a_target, 0.0, 0.0
+    band = copy.copy(self.brake_band) if shape_band else None  # the rollout's own press state: `update`'s stays untouched
     for i, t_idx in enumerate(MOONPILOT_CONTROL_T_IDX):
       t = float(t_idx)
       states = self._lead_states(leads, t, x, v_ego, lead_age, t)
@@ -1018,6 +1069,8 @@ class MoonpilotLongitudinalPlanner:
         model_weight=max(model_weight, min(self.model_fade + t / MOONPILOT_MODEL_BRAKE_FADE_T, 1.0)),
       )
       a_cmd = min(a_cmd, handback_cap + MOONPILOT_HANDBACK_JERK * t)  # the hand-back ceiling, rebuilt over the horizon as in `update`
+      if band is not None:
+        a_cmd = self._band(band, a_cmd, v, v, t - t_prev, lead_braking(states), e2e, steer_angle, accel_coast)
       a = float(np.clip(jerk_limit(a_cmd, a, t - t_prev, v, comfort_scale, lead_braking(states), positive_ramp(states, v)), ACCEL_MIN, ACCEL_MAX))
       speeds[i] = v
       accels[i] = a
@@ -1027,34 +1080,42 @@ class MoonpilotLongitudinalPlanner:
       v, t_prev = v_next, t
     return speeds, accels
 
-  def _radar_hold(self, lead, leads, v_ego):
+  def _radar_hold(self, lead, leads, v_ego, base_gap, radar_new):
     """The last radar leadOne, projected forward, as an extra lead0 candidate while radard has handed
     the slot to a vision-only lead or to nothing (MOONPILOT_RADAR_HOLD_T). The current lead stays in
-    `leads` beside it, so `min` takes the lower command."""
-    if lead.present and lead.radar:
-      a_lead, a_lead_tau = next((a, tau) for s, _, a, tau, _ in leads if s == LongitudinalPlanSource.lead0)
+    `leads` beside it, so `min` takes the lower command. It follows at the personality's `base_gap`: the
+    out-of-path relaxation belongs to the live lead it shadows, not to a track radard dropped."""
+    if lead.present and lead.radar and (radar_new or self.radar_hold is None):
+      held = next(item for item in leads if item.source == LongitudinalPlanSource.lead0)
       snapshot = SimpleNamespace(dRel=float(lead.dRel), vLead=float(lead.vLead), radar=True)
-      self.radar_hold = (snapshot, a_lead, a_lead_tau, 0.0, 0.0)
+      self.radar_hold = (snapshot, held.a_lead, held.a_lead_tau, 0.0, 0.0)
       return []
     if self.radar_hold is None:
       return []
     snapshot, a_lead, a_lead_tau, held, travel = self.radar_hold
     held += self.dt
     travel += v_ego * self.dt
+    if lead.present and lead.radar:
+      self.radar_hold = (snapshot, a_lead, a_lead_tau, held, travel)
+      return []  # a reused frame must not restart the hold's clock
     gap, v_lead, a_now = lead_state_at(snapshot, held, travel, a_lead, a_lead_tau)
     if held > MOONPILOT_RADAR_HOLD_T or v_ego <= MOONPILOT_RADAR_HOLD_MIN_V or gap <= MOONPILOT_RADAR_HOLD_MIN_GAP:
       self.radar_hold = None
       return []
     self.radar_hold = (snapshot, a_lead, a_lead_tau, held, travel)
     # A held track is a fallback for braking, not something to answer early: no slow accel.
-    return [Lead(LongitudinalPlanSource.lead0, SimpleNamespace(dRel=gap, vLead=v_lead, radar=True), a_now, a_lead_tau, 0.0)]
+    return [Lead(LongitudinalPlanSource.lead0, SimpleNamespace(dRel=gap, vLead=v_lead, radar=True), a_now, a_lead_tau, 0.0, base_gap)]
 
   def lead_age(self, lead, lead_age):
-    return lead_age + (self.radar_latency.applied() if lead.radar else 0.0)
+    return lead_age + (self.CP.radarDelay + self.radar_latency.applied() if lead.radar else 0.0)
+
+  def _base_gap(self, sm):
+    return MOONPILOT_T_FOLLOW.get(sm['selfdriveState'].personality.raw, MOONPILOT_T_FOLLOW[int(Personality.standard)])
 
   def time_gap(self, sm, lateral=None):
-    personality = sm['selfdriveState'].personality.raw
-    base = MOONPILOT_T_FOLLOW.get(personality, MOONPILOT_T_FOLLOW[int(Personality.standard)])
+    """lead0's time gap: the personality's, relaxed while the lead is predicted to leave the path. Only lead0 takes
+    this; lead1 and the radar hold follow at `_base_gap`."""
+    base = self._base_gap(sm)
     lateral = enabled(LEAD_LATERAL, self.params) if lateral is None else lateral
     target = base
     if lateral:

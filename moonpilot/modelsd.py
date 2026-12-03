@@ -216,8 +216,8 @@ class Worker:
       verdict = modelcatalog.admit(self.catalog, selection)
       if not verdict["admitted"]:
         raise _Refused(str(verdict["reason"]) or "this model cannot run here")
-      declared = modelcatalog.artifact_bytes(self.catalog, selection)
-      if (reason := modelstatus.capacity_reason(declared)) is not None:
+      declared, largest = modelcatalog.artifact_bytes(self.catalog, selection)
+      if (reason := modelstatus.capacity_reason(declared, largest)) is not None:
         raise _Refused(reason)
       self._fetch(job, self.catalog, selection, declared)
       if (reason := modelcatalog.verify_downloaded(selection)) is not None:
@@ -232,8 +232,8 @@ class Worker:
         raise _Refused(reason)
 
 
-    build_bytes = sum(member["size"] for member in resolved["members"].values())
-    if (reason := modelstatus.capacity_reason(build_bytes)) is not None:
+    sizes = [member["size"] for member in resolved["members"].values()]
+    if (reason := modelstatus.capacity_reason(sum(sizes), max(sizes, default=0))) is not None:
       raise _Refused(reason)
     self._build(job, selection, resolved)
     job.phase = modelstatus.PHASE_DONE

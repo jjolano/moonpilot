@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from moonpilot.latcontrol import moonpilot_latcontrol  # moonpilot seam, see AGENTS.md
+from moonpilot.lagd import applied_lat_delay  # moonpilot seam, see AGENTS.md
 from moonpilot.curvature import moonpilot_curvature, moonpilot_path_smooth  # moonpilot seam, see AGENTS.md
 from moonpilot.longcontrol import moonpilot_longcontrol  # moonpilot seam, see AGENTS.md
 from moonpilot.engage import ActuatorGate  # moonpilot seam, see AGENTS.md
@@ -143,13 +144,13 @@ class Controls:
     if self.curvature_reference is not None and CC.latActive and not self.sm.valid['lateralManeuverPlan']:  # moonpilot seam, see AGENTS.md
       new_desired_curvature = self.curvature_reference(
         model_v2, new_desired_curvature, v_ego=CS.vEgo,
-        lat_delay=self.sm['lateralDelay'].lateralDelay + self.moonpilot_lat_smooth,
+        lat_delay=applied_lat_delay(self.sm['lateralDelay'].lateralDelay) + self.moonpilot_lat_smooth,  # moonpilot seam, see AGENTS.md
         model_recv_time=self.sm.recv_time['modelV2'], now=self.sm.recv_time['selfdriveState'],
         model_valid=self.sm.valid['modelV2'] and self.sm.alive['modelV2'])
     if self.moonpilot_path_smooth is not None:  # moonpilot seam, see AGENTS.md
       new_desired_curvature = self.moonpilot_path_smooth.update(new_desired_curvature, CC.latActive)
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    lat_delay = self.sm["lateralDelay"].lateralDelay + self.moonpilot_lat_smooth  # moonpilot seam, see AGENTS.md
+    lat_delay = applied_lat_delay(self.sm["lateralDelay"].lateralDelay) + self.moonpilot_lat_smooth  # moonpilot seam, see AGENTS.md
 
     actuators.curvature = self.desired_curvature
     steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,

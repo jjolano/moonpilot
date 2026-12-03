@@ -24,7 +24,8 @@ from openpilot.common.pid import PIDController
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 
-from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, TORQUE_LATERAL, enabled, value
+from moonpilot.features import (STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, TORQUE_LATERAL, car_reason, enabled,
+                                value)
 
 # Error correction runs in lateral-acceleration space, where the same curvature error means less
 # lateral acceleration the slower the car goes; the speed schedule is what puts that back. These
@@ -237,5 +238,6 @@ def moonpilot_latcontrol(CP, CI, dt, params: Params | None = None) -> LatControl
   if not enabled(TORQUE_LATERAL, params):
     return None
   friction_rise = MOONPILOT_FRICTION_RISE if enabled(STEER_FRICTION_RAMP, params) else 0.0
-  return MoonpilotLatControlTorque(CP, CI, dt, value(STEER_HYSTERESIS, params), value(STEER_DAMPING, params), friction_rise,
+  damping_t = value(STEER_DAMPING, params) if car_reason(STEER_DAMPING, CP) is None else 0.0  # D needs a signed rate sensor
+  return MoonpilotLatControlTorque(CP, CI, dt, value(STEER_HYSTERESIS, params), damping_t, friction_rise,
                                    enabled(STEER_LOW_SPEED_FRICTION, params))

@@ -16,20 +16,29 @@ learned ~0 is correct and there is no double-count. That is why the old fingerpr
 (`MOONPILOT_RADAR_LATENCY = {"TOYOTA_RAV4_TSS2": 0.15}`) is unnecessary: the capability is
 observable on every radar car, not keyed by name.
 
-Four gates decide whether a frame teaches:
+Estimation is a signed same-track regression. For one radar track the true speed `v` is constant over a few seconds, so
+``vLead = v + aEgo · τ``, and `τ` is the within-track slope of `vLead` on `aEgo`: per `radarTrackId` the samples are
+centered on that track's own means, and the centered sums are pooled across tracks (a fixed-effects slope,
+``Σ(a - ā)(v - v̄) / Σ(a - ā)²``). A lead's own constant speed — a creeping car, a mis-set stationary target — drops out
+with the track mean instead of reading as latency, and zero-mean noise averages to zero instead of being rectified into
+a positive one by a one-sided acceptance window. The estimate is signed; only the *applied* value is clamped.
+
+Admission gates, none of which select on the response beyond a wide plausibility band:
 
 - the lead is present and radar (a vision lead has no sensor latency of this kind);
-- ``|aEgo| ≥ 0.6`` — the excitation floor the 429-sample measurement used;
-- ``0 < vLead / aEgo ≤ MAX`` — signs agree (a positive latency), and the ratio is inside the
-  one-sided ceiling. This is also the stationarity gate: a lead moving at absolute speed ``v``
-  reads ``τ_est = v/aEgo + τ``, which leaves the window unless ``v`` is small, and during
-  braking it goes negative and is dropped.
+- ``|aEgo| ≥ 0.6`` — the excitation floor the 429-sample measurement used (selecting on the regressor does not bias a slope);
+- ``|vLead| ≤ 1.5`` m/s — near rest, so the target's own acceleration is small over the track; wider than
+  ``MAX · |aEgo|`` at the strongest braking so the band does not truncate the response it measures;
+- everything finite. The same `radarTrackId` in both slots of one frame is one observation, not two.
 
-`applied()` is 0.0 until `MIN_SAMPLES` clear those gates — pass-through, i.e. the planner this
-fork had before — and clamped to ``[0, MAX]`` after. It persists in `MoonpilotRadarLatency`
-with its evidence count on the fork planner's own cadence, seeded at construction the same way
-`moonpilot/pitch.py` and `moonpilot/latency.py` seed. A learned value is not a behavior the
-driver flips, so there is no row in the registry.
+A track's first admitted sample only sets its mean and carries no slope information, so it is not counted.
+Tracks that do not appear in a frame are forgotten (their centered sums stay pooled).
+
+`applied()` is 0.0 until `MIN_SAMPLES` carry slope information *and* the pooled ``Σ(a - ā)²`` reaches `MIN_EXCITATION`
+(a slope fitted over a constant acceleration is not identified) — pass-through, i.e. the planner this fork had before —
+and clamped to ``[0, MAX]`` after. The pooled sums and count persist atomically in `MoonpilotRadarLatencyEvidence`, so
+partial drives retain their actual excitation. Older scalar/count stores contain no excitation and cannot seed the new
+regression; the scalar and count are still written as summaries.
 """
 
 import math
@@ -38,52 +47,65 @@ from typing import Any
 
 MOONPILOT_RADAR_LATENCY_KEY = "MoonpilotRadarLatency"  # the param the learned value persists in, as FLOAT
 MOONPILOT_RADAR_LATENCY_SAMPLES_KEY = "MoonpilotRadarLatencySamples"  # its evidence, as INT
-MOONPILOT_RADAR_LATENCY_MAX = 0.3  # s; one-sided ceiling — past this the projection is longer than
+MOONPILOT_RADAR_LATENCY_EVIDENCE_KEY = "MoonpilotRadarLatencyEvidence"  # atomic regression sums and sample count, as JSON
+MOONPILOT_RADAR_LATENCY_MAX = 0.3  # s; one-sided ceiling on the *applied* value — past this the projection is longer than
 # the window the stopping floor makes decisions over, and a
 # wrong high value is the direction that shortens the gap
 # at the end of a stop
-MOONPILOT_RADAR_LATENCY_MIN_SAMPLES = 50  # gated frames before the mean is applied; the RAV4 route
+MOONPILOT_RADAR_LATENCY_MIN_SAMPLES = 50  # slope-carrying frames before the estimate is applied; the RAV4 route
 # alone carried 429, so one drive of stop-and-go clears it
 MOONPILOT_RADAR_LATENCY_MIN_AEGO = 0.6  # m/s^2; excitation floor, the same one the 429-sample
 # measurement used
+MOONPILOT_RADAR_LATENCY_NEAR_REST = 1.5  # m/s; |vLead| ceiling for a near-rest target
+MOONPILOT_RADAR_LATENCY_MIN_EXCITATION = 18.0  # (m/s^2)^2; pooled within-track Σ(a - ā)² before the slope is trusted:
+# at 0.1 m/s of range-rate noise that is a 0.024 s standard error on the slope
 
-def persisted_seed(params: Any) -> tuple[float, int] | None:
-  """The persisted estimate as a seed: `(latency, evidence samples)` when usable, else None."""
-  seeded = params.get(MOONPILOT_RADAR_LATENCY_KEY, return_default=True)
-  if not isinstance(seeded, (int, float)) or not math.isfinite(seeded) or seeded <= 0.0:
-    return None
-  seeded_samples = params.get(MOONPILOT_RADAR_LATENCY_SAMPLES_KEY, return_default=True)
-  samples = seeded_samples if isinstance(seeded_samples, int) else 0
-  return min(seeded, MOONPILOT_RADAR_LATENCY_MAX), max(samples, MOONPILOT_RADAR_LATENCY_MIN_SAMPLES)
+
 
 
 class RadarLatencyEstimator:
-  """`τ = vLead / aEgo` on near-rest radar frames, as a running mean over the gated samples."""
+  """`vLead = v_track + aEgo · τ`, pooled across tracks as a within-track (fixed-effects) slope."""
 
   def __init__(self):
-    self.estimate = 0.0
     self.samples = 0
+    self.aa = 0.0  # pooled within-track Σ(a - ā)²
+    self.av = 0.0  # pooled within-track Σ(a - ā)(v - v̄)
+    self.tracks: dict[int, list[float]] = {}  # radarTrackId -> [n, mean a, mean v], tracks in the latest frame
+
+  @property
+  def estimate(self) -> float:
+    """The signed pooled slope, s; 0 with no evidence."""
+    return self.av / self.aa if self.aa > 0.0 else 0.0
 
   def seed(self, latency: float, samples: int) -> None:
-    """Resume a persisted estimate, clamped, so the next boot plans with it from the first frame."""
-    self.estimate = min(max(float(latency), 0.0), MOONPILOT_RADAR_LATENCY_MAX)
+    """Resume a persisted estimate and its count as pseudo-evidence, so the next boot plans with it from the first
+    frame when the count says it was trusted."""
     self.samples = max(int(samples), 0)
+    self.aa = float(min(self.samples, MOONPILOT_RADAR_LATENCY_MIN_SAMPLES))
+    self.av = self.aa * min(max(float(latency), -MOONPILOT_RADAR_LATENCY_MAX), MOONPILOT_RADAR_LATENCY_MAX)
+    self.tracks = {}
 
   def restore(self, params: Any) -> None:
-    seed = persisted_seed(params)
-    if seed is not None:
-      self.seed(*seed)
+    evidence = params.get(MOONPILOT_RADAR_LATENCY_EVIDENCE_KEY, return_default=True)
+    if not isinstance(evidence, dict):
+      return
+    samples, aa, av = evidence.get("samples"), evidence.get("aa"), evidence.get("av")
+    if isinstance(samples, int) and not isinstance(samples, bool) and samples >= 0 and \
+       all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (aa, av)) and \
+       aa >= 0.0 and (aa > 0.0 or av == 0.0):
+      self.samples, self.aa, self.av = samples, float(aa), float(av)
+      self.tracks = {}
 
   def persist(self, params: Any) -> None:
-    """The value *and its evidence*: a drive that only earned a few samples hands them on, and it is the count that
-    decides whether the next boot applies them (`persisted_seed`), so a partial drive is not thrown away."""
+    """Persist the actual evidence atomically; the scalar and count are summaries only."""
     if self.samples > 0:
-      params.put(MOONPILOT_RADAR_LATENCY_KEY, round(self.estimate, 4))
+      params.put(MOONPILOT_RADAR_LATENCY_EVIDENCE_KEY, {"samples": self.samples, "aa": self.aa, "av": self.av})
+      params.put(MOONPILOT_RADAR_LATENCY_KEY, round(min(max(self.estimate, -MOONPILOT_RADAR_LATENCY_MAX), MOONPILOT_RADAR_LATENCY_MAX), 4))
       params.put(MOONPILOT_RADAR_LATENCY_SAMPLES_KEY, self.samples)
 
   @property
   def status(self) -> str:
-    return "estimated" if self.samples >= MOONPILOT_RADAR_LATENCY_MIN_SAMPLES else "measuring"
+    return "estimated" if self.samples >= MOONPILOT_RADAR_LATENCY_MIN_SAMPLES and self.aa >= MOONPILOT_RADAR_LATENCY_MIN_EXCITATION else "measuring"
 
   def applied(self) -> float:
     """What `_lead_age` adds to a radar lead's age. Zero until trusted, and bounded after."""
@@ -91,18 +113,27 @@ class RadarLatencyEstimator:
       return 0.0
     return min(max(self.estimate, 0.0), MOONPILOT_RADAR_LATENCY_MAX)
 
-  def update(self, lead, a_ego: float) -> None:
-    """One frame of one lead. An absent, vision, unexcited or implausible frame teaches nothing."""
-    if not (lead.present and lead.radar):
-      return
-    v_lead = float(lead.vLead)
+  def update(self, leads, a_ego: float) -> None:
+    """One new radarState frame: its `(leadOne, leadTwo)` and the raw `carState.aEgo`. An absent, vision, unexcited or
+    implausible lead teaches nothing; a track seen in both slots is one observation."""
     a_ego = float(a_ego)
-    if not (math.isfinite(v_lead) and math.isfinite(a_ego)):
+    seen = {}
+    for lead in leads:
+      if lead.present and lead.radar:
+        seen.setdefault(int(lead.radarTrackId), float(lead.vLead))
+    self.tracks = {track: self.tracks[track] for track in seen if track in self.tracks}
+    if not math.isfinite(a_ego) or abs(a_ego) < MOONPILOT_RADAR_LATENCY_MIN_AEGO:
       return
-    if abs(a_ego) < MOONPILOT_RADAR_LATENCY_MIN_AEGO:
-      return
-    tau = v_lead / a_ego
-    if not (0.0 < tau <= MOONPILOT_RADAR_LATENCY_MAX):
-      return
-    self.samples += 1
-    self.estimate += (tau - self.estimate) / self.samples
+    for track, v in seen.items():
+      if not math.isfinite(v) or abs(v) > MOONPILOT_RADAR_LATENCY_NEAR_REST:
+        continue
+      n, mean_a, mean_v = self.tracks.get(track, (0.0, 0.0, 0.0))
+      n += 1.0
+      delta_a = a_ego - mean_a
+      mean_a += delta_a / n
+      mean_v += (v - mean_v) / n
+      self.tracks[track] = [n, mean_a, mean_v]
+      if n > 1.0:  # the first sample only sets the means
+        self.aa += delta_a * (a_ego - mean_a)
+        self.av += delta_a * (v - mean_v)
+        self.samples += 1

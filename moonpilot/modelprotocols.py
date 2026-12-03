@@ -1,5 +1,6 @@
 """The model protocol table and its structural admission rules."""
 
+import math
 import datetime
 from dataclasses import dataclass
 from typing import Any
@@ -282,7 +283,9 @@ def set_reason(proto: Protocol, members: dict[str, dict]) -> str | None:
   policy = members[proto.policy_role]
   buffer_shape = (policy.get("input_shapes") or {}).get("features_buffer")
   if width is not None and isinstance(buffer_shape, list) and buffer_shape:
-    if width != buffer_shape[-1]:
+    # [1, T, D] or a spatial [1, T, H, W, C]: the feature is everything after the time axis.
+    feature_width = math.prod(buffer_shape[2:]) if len(buffer_shape) > 2 else buffer_shape[-1]
+    if width != feature_width:
       return HIDDEN_STATE_MISMATCH
   return None
 

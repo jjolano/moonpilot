@@ -116,16 +116,16 @@ def lat_accel_budget(direction, roll, scale=1.0):
 
 
 class CurveTarget(NamedTuple):
-  """Where the path is worth slowing to: `x` in meters ahead of the car now, `v` in m/s there.
-  `curve_targets` re-references the model's own `position.x` to the car by the travel the caller
+  """Where the path is worth slowing to: `x` in meters of path ahead of the car now (arc length, `path_length`), `v` in
+  m/s there. `curve_targets` re-references the model's own path to the car by the travel the caller
   passes as `ahead`, so every consumer compares it against plain ego travel."""
 
   x: np.ndarray
   v: np.ndarray
 
 
-def jerk_ceiling_speed(curv, x) -> np.ndarray:
-  """The speed each path sample is worth under `v^3 * |dk/ds| <= MOONPILOT_CURVE_J_LAT`.
+def jerk_ceiling_speed(curv, s) -> np.ndarray:
+  """The speed each path sample is worth under `v^3 * |dk/ds| <= MOONPILOT_CURVE_J_LAT`, `s` the path length to it.
 
   `|dk/ds|` is a centered difference over `MOONPILOT_CURVE_JERK_STEP` meters rather than between the
   model's own samples, because the pre-brake takes the *deepest* sample of the window and the
@@ -144,7 +144,7 @@ def jerk_ceiling_speed(curv, x) -> np.ndarray:
   unbiased rather than reading half of itself.
   """
   curv = np.asarray(curv, dtype=float)
-  x = np.asarray(x, dtype=float)
+  x = np.asarray(s, dtype=float)
   v_jerk = np.full(x.shape, np.inf)
   finite = np.isfinite(x) & np.isfinite(curv)
   if finite.sum() < 2:
@@ -158,6 +158,18 @@ def jerk_ceiling_speed(curv, x) -> np.ndarray:
   dk_ds = np.abs(np.interp(right, xs, cs) - np.interp(left, xs, cs)) / np.maximum(right - left, 1e-9)
   v_jerk[finite] = np.cbrt(MOONPILOT_CURVE_J_LAT / np.maximum(dk_ds, 1e-9))
   return v_jerk
+
+
+def path_length(x, y) -> np.ndarray:
+  """Distance along the path to each sample: the planar length `sqrt(dx^2 + dy^2)` summed from the origin, not the
+  forward projection `x`. A tight turn's projection runs short of the road the car must drive (on route `0000044d`
+  the jerk ceiling read 6-22 % low on it), and both the curvature's rate and the distance to brake in are per meter
+  of road. A sample with a non-finite coordinate is NaN and adds nothing to the ones after it."""
+  if len(x) == 0:
+    return np.zeros(0)
+  step = np.hypot(np.diff(x), np.diff(y))
+  s = np.nan_to_num(np.hypot(x[0], y[0])) + np.concatenate(([0.0], np.cumsum(np.nan_to_num(step))))
+  return np.where(np.isfinite(x) & np.isfinite(y), s, np.nan)
 
 
 def curve_targets(model, allowed, roll=0.0, scale=1.0, ahead=0.0) -> CurveTarget | None:
@@ -188,6 +200,7 @@ def curve_targets(model, allowed, roll=0.0, scale=1.0, ahead=0.0) -> CurveTarget
   if not math.isfinite(ahead) or ahead <= 0.0:
     ahead = 0.0
   x = np.asarray(model.position.x, dtype=float)
+  y = np.asarray(model.position.y, dtype=float)
   psi_rate = np.asarray(model.orientationRate.z, dtype=float)
   v_path = np.asarray(model.velocity.x, dtype=float)
   n = min(len(x), len(psi_rate), len(v_path), len(MOONPILOT_CURVE_T_IDX))
@@ -195,14 +208,17 @@ def curve_targets(model, allowed, roll=0.0, scale=1.0, ahead=0.0) -> CurveTarget
     return None
   keep = MOONPILOT_CURVE_T_IDX[:n] <= MOONPILOT_CURVE_PREVIEW_T
   x, psi_rate, v_path = x[:n][keep], psi_rate[:n][keep], v_path[:n][keep]
+  # A path with no lateral samples is read as straight: its arc length is its forward extent.
+  y = y[:n][keep] if len(y) >= n else np.zeros(x.shape)
+  s = path_length(x, y)
   curv = psi_rate / np.maximum(v_path, MOONPILOT_CURVE_MIN_PATH_SPEED)
   budget = lat_accel_budget(np.sign(curv), roll, scale)
   v_accel = np.sqrt(budget / np.maximum(np.abs(curv), 1e-6))
-  v_target = np.maximum(np.minimum(v_accel, jerk_ceiling_speed(curv, x)), MOONPILOT_CURVE_V_MIN)
-  finite = np.isfinite(x) & np.isfinite(v_target)
+  v_target = np.maximum(np.minimum(v_accel, jerk_ceiling_speed(curv, s)), MOONPILOT_CURVE_V_MIN)
+  finite = np.isfinite(s) & np.isfinite(v_target)
   if not finite.any():
     return None
-  return CurveTarget(x[finite] - ahead, v_target[finite])
+  return CurveTarget(s[finite] - ahead, v_target[finite])
 
 
 def curve_accel(v_ego, x_ego, curve) -> float:
@@ -280,12 +296,14 @@ class LatAccelBiasEstimator:
   """
 
   def __init__(self, dt: float = DT_MDL):
+    self.dt = dt
     self.delay_frames = max(1, int(round(MOONPILOT_CURVE_BIAS_T / dt)))
     self.pair_len = self.delay_frames + 1  # predictions held, so the one paired is `MOONPILOT_CURVE_BIAS_T` old
     self.predicted: deque[float] = deque(maxlen=self.pair_len)
+    self.timed: deque[tuple[float, float]] = deque()  # (capture_t, |predicted|), for the stamped pairing
+    self.last_measured_t = -math.inf
     self.filter = FirstOrderFilter(1.0, MOONPILOT_CURVE_BIAS_RC, dt)
     self.samples = 0
-
 
   def seed(self, scale: float, samples: int) -> None:
     """Resume a persisted scale, the `lagd.reset` pattern: the filter starts at the value with
@@ -320,14 +338,33 @@ class LatAccelBiasEstimator:
       return 1.0
     return min(max(self.estimate, 1.0), MOONPILOT_CURVE_BIAS_MAX)
 
-  def update(self, predicted, measured, valid: bool) -> None:
+  def update(self, predicted, measured, valid: bool, capture_t=None, measured_t=None) -> None:
+    """Score `measured` against the prediction made about its moment. With both stamps finite (seconds, one clock:
+    the frame the prediction came from and the measurement's own) the prediction is the stored one whose
+    `capture_t + MOONPILOT_CURVE_BIAS_T` is within half a model period of `measured_t`, and a measurement with none is
+    skipped; frame skips and transport delay then cost nothing. Otherwise the pair is `delay_frames` updates apart."""
     if not valid:
       self.predicted.clear()
+      self.timed.clear()
       return
-    self.predicted.append(abs(float(predicted)))
-    if len(self.predicted) < self.pair_len:
-      return
-    p, m = self.predicted[0], abs(float(measured))
+    if capture_t is not None and measured_t is not None and math.isfinite(capture_t) and math.isfinite(measured_t):
+      if not self.timed or capture_t > self.timed[-1][0]:
+        self.timed.append((capture_t, abs(float(predicted))))
+      while self.timed and self.timed[0][0] + MOONPILOT_CURVE_BIAS_T < measured_t - 0.5 * self.dt:
+        self.timed.popleft()  # no later measurement can match it either
+      if measured_t <= self.last_measured_t:
+        return  # the same measurement again
+      self.last_measured_t = measured_t
+      match = min(self.timed, key=lambda s: abs(s[0] + MOONPILOT_CURVE_BIAS_T - measured_t), default=None)
+      if match is None or abs(match[0] + MOONPILOT_CURVE_BIAS_T - measured_t) > 0.5 * self.dt:
+        return
+      p = match[1]
+    else:
+      self.predicted.append(abs(float(predicted)))
+      if len(self.predicted) < self.pair_len:
+        return
+      p = self.predicted[0]
+    m = abs(float(measured))
     if not (math.isfinite(p) and math.isfinite(m)):
       return
     if p <= MOONPILOT_CURVE_BIAS_MIN_LAT_ACCEL or m <= MOONPILOT_CURVE_BIAS_MIN_LAT_ACCEL:

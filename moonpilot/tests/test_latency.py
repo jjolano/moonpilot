@@ -30,6 +30,7 @@ from moonpilot.latency import (
   LongLagEstimator,
   applied_long_delay,
   persisted_seed,
+  MOONPILOT_LAG_HISTORY_VERSION,
 )
 from moonpilot.learned import PERSIST_EVERY, completed_blocks
 from moonpilot.longitudinal import MoonpilotLongitudinalPlanner
@@ -62,13 +63,30 @@ def _plant(est: LongLagEstimator, command, lag: int, frames: int, valid=True):
 
 class TestLongLagEstimator(unittest.TestCase):
   def test_recovers_a_known_dead_time(self):
-    """Six frames of dead time, 0.30 s, read back to within one frame. This is also the case where
-    the planner's projection actually changes: `applied_delay` is above the stock constant."""
+    """Six frames of dead time, 0.30 s, with the command and the measurement co-timed, read back to within 0.02 s.
+    This is also the case where the planner's projection actually changes: `applied_delay` is above the stock constant."""
     est = LongLagEstimator(CP)
     _plant(est, _square(0.25, 1.5), lag=6, frames=SETTLED_FRAMES)
     self.assertEqual(est.status, "estimated")
-    self.assertAlmostEqual(est.estimate, 0.30, delta=DT_MDL)
-    self.assertAlmostEqual(est.applied_delay(), 0.30, delta=DT_MDL)
+    self.assertAlmostEqual(est.estimate, 0.30, delta=0.02)
+    self.assertAlmostEqual(est.applied_delay(), 0.30, delta=0.02)
+
+  def test_masked_spikes_are_not_excitation(self):
+    """A quiet ±0.02 m/s^2 plant with a 1.5 m/s^2 spike every 7.5 s, each one flagged invalid. The excitation floor
+    reads the samples the correlation uses, so the masked spikes do not clear it: measured on the raw extrema this
+    plant produced five blocks."""
+    est = LongLagEstimator(CP)
+    noise = np.random.default_rng(0).standard_normal(SETTLED_FRAMES)
+    history: list[float] = []
+    for k in range(SETTLED_FRAMES):
+      cmd = 0.02 * (1.0 if noise[k // 10] > 0 else -1.0)
+      history.append(cmd)
+      if k % 150 == 0:
+        est.update(1.5, 1.5, False)
+      else:
+        est.update(cmd, history[k - 6] if k >= 6 else 0.0, True)
+    self.assertEqual(est.valid_blocks, 0)
+    self.assertEqual(est.status, "unestimated")
 
   def test_the_applied_delay_never_drops_below_stock(self):
     """Two frames, 0.10 s: measured, believed, and *not* applied — the live value may only lengthen
@@ -150,9 +168,22 @@ class TestLongLagEstimator(unittest.TestCase):
     self.assertAlmostEqual(est.applied_delay(), CP.longitudinalActuatorDelay, delta=1e-9)
 
 
+LEGACY = 0.45 + DT_MDL  # the legacy scalar 0.45 as migrated on read: it paired the previous frame's command
+
+
+def _v2(blocks):
+  """The history as this version writes it."""
+  return {"version": MOONPILOT_LAG_HISTORY_VERSION, "blocks": list(blocks)}
+
+
+def _store(overrides):
+  """A store with the fork planner on, as `applied_long_delay` and the planner see it in force."""
+  return params(on=False, overrides={"MoonpilotLongitudinal": True, **overrides})
+
+
 def _lag_params(seed: float, blocks: int = MOONPILOT_LAG_BLOCKS_NEEDED, history=None):
   """A store holding the learned lag as a drive would leave it: the value, its evidence, and optionally the blocks."""
-  return params(on=False, overrides={MOONPILOT_LAG_KEY: seed, MOONPILOT_LAG_BLOCKS_KEY: blocks, MOONPILOT_LAG_HISTORY_KEY: history})
+  return _store({MOONPILOT_LAG_KEY: seed, MOONPILOT_LAG_BLOCKS_KEY: blocks, MOONPILOT_LAG_HISTORY_KEY: history})
 
 
 class TestPlannerWiring(unittest.TestCase):
@@ -193,7 +224,7 @@ class TestPlannerWiring(unittest.TestCase):
     seeded_planner, seeded = self._commands(0.45)
 
     self.assertAlmostEqual(unseeded_planner.action_t, CP.longitudinalActuatorDelay + DT_MDL, delta=1e-9)
-    self.assertAlmostEqual(seeded_planner.action_t, 0.45 + DT_MDL, delta=1e-9)
+    self.assertAlmostEqual(seeded_planner.action_t, LEGACY + DT_MDL, delta=1e-9)
 
     self.assertLess(min(unseeded), -0.5)
     self.assertNotEqual(seeded, unseeded)
@@ -220,7 +251,7 @@ class TestPlannerWiring(unittest.TestCase):
     exercise persisted values and counts, while the declared `"0.0"` default stays below the ROI floor."""
     seeded = MoonpilotLongitudinalPlanner(CP, params=_lag_params(0.45, blocks=0))
     self.assertEqual(seeded.long_lag.status, "estimated")
-    self.assertAlmostEqual(seeded.action_t, 0.45 + DT_MDL, delta=1e-9)
+    self.assertAlmostEqual(seeded.action_t, LEGACY + DT_MDL, delta=1e-9)
 
     unmeasured = MoonpilotLongitudinalPlanner(CP, params=_lag_params(0.0, blocks=0))
     self.assertEqual(unmeasured.long_lag.status, "unestimated")
@@ -238,21 +269,21 @@ class TestPlannerWiring(unittest.TestCase):
 
     trusted = MoonpilotLongitudinalPlanner(CP, params=_lag_params(0.45))
     self.assertEqual(trusted.long_lag.status, "estimated")
-    self.assertAlmostEqual(trusted.action_t, 0.45 + DT_MDL, delta=1e-9)
+    self.assertAlmostEqual(trusted.action_t, LEGACY + DT_MDL, delta=1e-9)
 
   def test_a_boot_resumes_the_persisted_blocks_not_their_mean(self):
     """The history wins over the value and count: the blocks come back as they were, so their spread
     is still what `MAX_LAG_STD` judges, and the next persist writes them back out unchanged."""
     history = [0.40, 0.50, 0.40, 0.50, 0.45]
-    planner = MoonpilotLongitudinalPlanner(CP, params=_lag_params(0.45, history=history))
+    planner = MoonpilotLongitudinalPlanner(CP, params=_lag_params(0.45, history=_v2(history)))
     np.testing.assert_allclose(completed_blocks(planner.long_lag.block_avg), history, atol=1e-9)
     self.assertAlmostEqual(planner.long_lag.block_avg.get()[1], float(np.std(history)), delta=1e-9)
     self.assertAlmostEqual(planner.action_t, 0.45 + DT_MDL, delta=1e-9)
 
-    planner = make_planner(params=_lag_params(0.45, history=history))
+    planner = make_planner(params=_lag_params(0.45, history=_v2(history)))
     for _ in range(PERSIST_EVERY):
       planner.update(inputs())
-    self.assertEqual(planner.params.puts.get(MOONPILOT_LAG_HISTORY_KEY), history)
+    self.assertEqual(planner.params.puts.get(MOONPILOT_LAG_HISTORY_KEY), _v2(history))
 
   def test_evidence_accumulates_across_seeds(self):
     """Blocks carried from earlier drives plus the one this drive earns is a trusted mean: the count
@@ -260,7 +291,7 @@ class TestPlannerWiring(unittest.TestCase):
     restarting. The value stays inside the same gates — it is the *amount* of evidence that is being
     accumulated, not its quality."""
     est = LongLagEstimator(CP, DT_MDL)
-    est.restore(_lag_params(0.30, blocks=MOONPILOT_LAG_BLOCKS_NEEDED - 1))
+    est.restore(_lag_params(0.30, history=_v2([0.30] * (MOONPILOT_LAG_BLOCKS_NEEDED - 1))))
     self.assertEqual(est.status, "unestimated")
     self.assertAlmostEqual(est.applied_delay(), CP.longitudinalActuatorDelay, delta=1e-9)
 
@@ -276,36 +307,63 @@ class TestAppliedLongDelay(unittest.TestCase):
   """Modeld and the planner accept the same persisted estimate."""
 
   def test_the_stock_constant_is_the_floor_and_the_fallback(self):
-    zero = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.0, MOONPILOT_LAG_BLOCKS_KEY: 0, MOONPILOT_LAG_HISTORY_KEY: None})
+    zero = _store({MOONPILOT_LAG_KEY: 0.0, MOONPILOT_LAG_BLOCKS_KEY: 0, MOONPILOT_LAG_HISTORY_KEY: None})
     self.assertIsNone(persisted_seed(zero))
     self.assertAlmostEqual(applied_long_delay(CP, zero), CP.longitudinalActuatorDelay, delta=1e-9)
     self.assertAlmostEqual(applied_long_delay(CP, zero, 0.3), CP.longitudinalActuatorDelay + 0.3, delta=1e-9)
 
-  def test_a_trusted_value_is_applied_with_its_evidence(self):
-    trusted = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
-    uncounted = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: 0, MOONPILOT_LAG_HISTORY_KEY: None})
-    partial = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: 1, MOONPILOT_LAG_HISTORY_KEY: None})
-    self.assertAlmostEqual(applied_long_delay(CP, trusted), 0.45, delta=1e-9)
-    self.assertAlmostEqual(applied_long_delay(CP, uncounted), 0.45, delta=1e-9)
+  def test_a_legacy_scalar_is_applied_with_its_evidence_migrated_one_frame(self):
+    trusted = _store({MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
+    uncounted = _store({MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: 0, MOONPILOT_LAG_HISTORY_KEY: None})
+    partial = _store({MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: 1, MOONPILOT_LAG_HISTORY_KEY: None})
+    self.assertAlmostEqual(applied_long_delay(CP, trusted), 0.45 + DT_MDL, delta=1e-9)
+    self.assertAlmostEqual(applied_long_delay(CP, uncounted), 0.45 + DT_MDL, delta=1e-9)
     self.assertAlmostEqual(applied_long_delay(CP, partial), CP.longitudinalActuatorDelay, delta=1e-9)
 
+  def test_the_validated_history_wins_over_a_diverged_scalar(self):
+    """An interrupted write left the scalar at 0.5 beside a history of five 0.3 blocks: modeld and the planner both read
+    the history."""
+    diverged = _store({MOONPILOT_LAG_KEY: 0.5, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: _v2([0.3] * 5)})
+    self.assertAlmostEqual(applied_long_delay(CP, diverged), 0.3, delta=1e-9)
+    planner = LongLagEstimator(CP)
+    planner.restore(diverged)
+    self.assertAlmostEqual(planner.applied_delay(), 0.3, delta=1e-9)
+
+  def test_a_legacy_history_list_migrates_by_one_frame(self):
+    legacy = _store({MOONPILOT_LAG_KEY: 0.25, MOONPILOT_LAG_BLOCKS_KEY: 5, MOONPILOT_LAG_HISTORY_KEY: [0.25] * 5})
+    self.assertAlmostEqual(applied_long_delay(CP, legacy), 0.25 + DT_MDL, delta=1e-9)
+    planner = LongLagEstimator(CP)
+    planner.restore(legacy)
+    np.testing.assert_allclose(completed_blocks(planner.block_avg), [0.25 + DT_MDL] * 5, atol=1e-9)
+
+  def test_an_unknown_history_version_falls_back_to_the_scalar(self):
+    future = _store({MOONPILOT_LAG_KEY: 0.45, MOONPILOT_LAG_BLOCKS_KEY: 5, MOONPILOT_LAG_HISTORY_KEY: {"version": 3, "blocks": [0.3] * 5}})
+    self.assertAlmostEqual(applied_long_delay(CP, future), 0.45 + DT_MDL, delta=1e-9)
+
+  def test_the_stock_horizon_applies_with_the_fork_planner_off(self):
+    """No fork planner, no fork projection: the learned history is not what the stock MPC's action horizon runs on."""
+    off = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.3, MOONPILOT_LAG_BLOCKS_KEY: 5, MOONPILOT_LAG_HISTORY_KEY: _v2([0.3] * 5)})
+    self.assertAlmostEqual(applied_long_delay(CP, off, 0.1), CP.longitudinalActuatorDelay + 0.1, delta=1e-9)
+    on = _store({MOONPILOT_LAG_HISTORY_KEY: _v2([0.3] * 5)})
+    self.assertAlmostEqual(applied_long_delay(CP, on, 0.1), 0.4, delta=1e-9)
+
   def test_the_roi_bounds_the_value(self):
-    high = params(on=False, overrides={MOONPILOT_LAG_KEY: 1.5, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
-    low = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.02, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
+    high = _store({MOONPILOT_LAG_KEY: 1.5, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
+    low = _store({MOONPILOT_LAG_KEY: 0.02, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED, MOONPILOT_LAG_HISTORY_KEY: None})
     self.assertAlmostEqual(applied_long_delay(CP, high), MOONPILOT_LAG_MAX, delta=1e-9)
     self.assertAlmostEqual(applied_long_delay(CP, low), CP.longitudinalActuatorDelay, delta=1e-9)
 
   def test_wide_history_is_rejected_by_modeld_and_planner(self):
-    wide = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.40, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED,
-                                       MOONPILOT_LAG_HISTORY_KEY: [0.10, 0.20, 0.50, 0.55, 0.60]})
+    wide = _store({MOONPILOT_LAG_KEY: 0.40, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED,
+                   MOONPILOT_LAG_HISTORY_KEY: _v2([0.10, 0.20, 0.50, 0.55, 0.60])})
     planner = LongLagEstimator(CP)
     planner.restore(wide)
     self.assertEqual(planner.status, "unestimated")
     self.assertAlmostEqual(applied_long_delay(CP, wide), CP.longitudinalActuatorDelay, delta=1e-9)
 
   def test_tight_history_is_applied_by_modeld_and_planner(self):
-    tight = params(on=False, overrides={MOONPILOT_LAG_KEY: 0.40, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED,
-                                        MOONPILOT_LAG_HISTORY_KEY: [0.39, 0.40, 0.40, 0.41, 0.40]})
+    tight = _store({MOONPILOT_LAG_KEY: 0.40, MOONPILOT_LAG_BLOCKS_KEY: MOONPILOT_LAG_BLOCKS_NEEDED,
+                    MOONPILOT_LAG_HISTORY_KEY: _v2([0.39, 0.40, 0.40, 0.41, 0.40])})
     planner = LongLagEstimator(CP)
     planner.restore(tight)
     self.assertEqual(planner.status, "estimated")

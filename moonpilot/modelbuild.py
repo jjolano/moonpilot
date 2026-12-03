@@ -30,8 +30,6 @@ from typing import Any, NamedTuple
 from openpilot.common.transformations.model import DM_INPUT_SIZE
 from openpilot.common.version import get_version
 
-from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS
-
 from moonpilot import modelprotocols, models
 from moonpilot.modelpickle import dump_oob, load_oob
 
@@ -60,6 +58,9 @@ for _flag in TG_FLAGS.split():
   _name, _value = _flag.split("=", 1)
   os.environ.setdefault(_name, _value)
 os.environ.setdefault("GMMU", "0")  # for chestnut fast loading, noop for qcom
+
+# After the env block: `modeld` imports tinygrad, which reads the flags above on first import.
+from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS
 
 from tinygrad.device import Device
 from tinygrad.engine.jit import TinyJit
@@ -442,6 +443,21 @@ def _queue_shapes_for_record(input_shapes: dict, frame_skip: int) -> list[list[A
   ]
 
 
+def _split_queue_shapes(vision_shapes: dict, policy_shapes: list[dict], frame_skip: int) -> list[list[Any]]:
+  """The split JIT's queues: the two frame queues, then a feature and a desire queue per policy
+  role, named by position. The feature queue is `frame_skip * (T - 1) + 1` long, so the `::frame_skip`
+  sample of its `T` slots ends on the last one: the feature `run_policy` has just pushed."""
+  img = vision_shapes["img"]
+  n_frames = img[1] // 6
+  frame_q = [frame_skip * (n_frames - 1) + 1, 6, img[2], img[3]]
+  queues: list[list[Any]] = [["img_q", frame_q, "uint8"], ["big_img_q", list(frame_q), "uint8"]]
+  for index, shapes in enumerate(policy_shapes):
+    features, desire_pulse = shapes["features_buffer"], shapes["desire_pulse"]
+    queues.append([f"feat_q_{index}", [frame_skip * (features[1] - 1) + 1, features[0], int(_product(features[2:]))], "float32"])
+    queues.append([f"desire_q_{index}", [frame_skip * desire_pulse[1], desire_pulse[0], desire_pulse[2]], "float32"])
+  return queues
+
+
 def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], configuration: dict,
                    camera_resolutions, payload: dict) -> None:
   """Compile the split vision and policy roles into one runtime.
@@ -481,19 +497,8 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
   packed_npy_size = sum(sizes) * 4
   role_sizes = {role: [int(_product(shape)) for _name, shape in role_fields[role]] for role in policy_roles}
 
-  queue_shapes: list[list[Any]] = []
-  queue_keys: list[str] = []
-  img = vision_shapes["img"]
-  n_frames = img[1] // 6
-  for name in ("img_q", "big_img_q"):
-    queue_shapes.append([name, [frame_skip * (n_frames - 1) + 1, 6, img[2], img[3]], "uint8"])
-    queue_keys.append(name)
-  for index, role in enumerate(policy_roles):
-    features = interfaces[role]["input_shapes"]["features_buffer"]
-    desire_pulse = interfaces[role]["input_shapes"]["desire_pulse"]
-    queue_shapes.append([f"feat_q_{index}", [frame_skip * features[1], features[0], int(_product(features[2:]))], "float32"])
-    queue_shapes.append([f"desire_q_{index}", [frame_skip * desire_pulse[1], desire_pulse[0], desire_pulse[2]], "float32"])
-    queue_keys.extend([f"feat_q_{index}", f"desire_q_{index}"])
+  queue_shapes = _split_queue_shapes(vision_shapes, [interfaces[role]["input_shapes"] for role in policy_roles], frame_skip)
+  queue_keys = [name for name, _shape, _dtype in queue_shapes]
 
   sample_skip_fn = partial(sample_skip, frame_skip=frame_skip)
   sample_desire_fn = partial(sample_desire, frame_skip=frame_skip)
@@ -503,7 +508,7 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
     """One `run_policy` per camera resolution: the warp and the frame copy size are the resolution's,
     and the JIT captured against them is what gets pickled for that resolution."""
 
-    def run_policy(img_q, big_img_q, packed_npy_inputs, *queues):
+    def run_policy(img_q, big_img_q, packed_npy_inputs, **queues):
       packed_input = packed_npy_inputs.to(Device.DEFAULT)
       Tensor.realize(packed_input)
       floats = packed_input[:packed_npy_size].bitcast("float32")
@@ -524,7 +529,7 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
         chunk = rest[offset:offset + sum(role_sizes[role])].split(role_sizes[role])
         offset += sum(role_sizes[role])
         values = {name: tensor.reshape(shape) for (name, shape), tensor in zip(fields, chunk, strict=True)}
-        feat_q, desire_q = queues[2 * index:2 * index + 2]
+        feat_q, desire_q = queues[f"feat_q_{index}"], queues[f"desire_q_{index}"]
         inputs = {
           "features_buffer": shift_and_sample(feat_q, new_feature, sample_skip_fn).reshape(
             interfaces[role]["input_shapes"]["features_buffer"]),
@@ -547,22 +552,28 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
     frame_copy_size = models.nv12_copy_size(nv12.stride, nv12.y_height, nv12.uv_height)
     warp = make_warp(nv12, model_w, model_h)
     run_policy = make_split_run_policy(warp, frame_copy_size)
-    make_queues = partial(_make_split_queues, queue_shapes, packed_npy_size, frame_copy_size)
+    make_queues = partial(_make_split_queues, queue_shapes, npy_shapes, packed_npy_size, frame_copy_size)
     jit = TinyJit(run_policy, prune=True)
     payload["run_model"][(cam_w, cam_h)] = compile_jit(jit, queue_keys + ["packed_npy_inputs"], make_queues)
 
   payload["metadata"] = _family_metadata(proto, interfaces, npy_shapes, packed_npy_size, queue_shapes, queue_keys + ["packed_npy_inputs"])
 
 
-def _make_split_queues(queue_shapes, packed_npy_size, frame_copy_size, device):
-  """This module's `compile_jit` queue factory: the same buffers the runtime rebuilds, per camera resolution."""
+def _make_split_queues(queue_shapes, npy_shapes, packed_npy_size, frame_copy_size, device):
+  """This module's `compile_jit` queue factory: the same buffers the runtime rebuilds, per camera
+  resolution, as `(queues, npy views, frame views)` like `make_input_queues`."""
   queues = {}
   for key, shape, dtype in queue_shapes:
     array = np.zeros(tuple(shape), dtype=np.uint8 if dtype == "uint8" else np.float32)
     queues[key] = Tensor(array, device=device).contiguous().realize()
   packed_input = np.zeros(packed_npy_size + 2 * frame_copy_size, dtype=np.uint8)
   queues["packed_npy_inputs"] = Tensor(packed_input, device="NPY").realize()
-  return queues
+  floats = packed_input[:packed_npy_size].view(np.float32)
+  sizes = [int(_product(shape)) for _name, shape in npy_shapes]
+  npy = {name: part.reshape(shape) for (name, shape), part in zip(npy_shapes, np.split(floats, np.cumsum(sizes[:-1])), strict=True)}
+  frames = packed_input[packed_npy_size:]
+  frame_views = {"img": frames[:frame_copy_size], "big_img": frames[frame_copy_size:]}
+  return queues, npy, frame_views
 
 
 def _compile_dmonitoring(proto, members: dict[str, str], interfaces: dict[str, dict], payload: dict) -> None:

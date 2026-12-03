@@ -15,7 +15,9 @@ suite against a second solver iterated to convergence on the same inputs, and bo
 - **Why steps, not codegen'd SQP.** SQP capped at 3 iterations was tried: the prebuilt libacados prints
   `ocp_nlp_sqp: maximum iterations reached` to stdout on every capped frame, and with the NLP tolerances at their 1e-6
   default under a 1e-3 QP tolerance every frame is capped. Iterating here also leaves the generated solver alone.
-- **A failed solve is retried once from a cold seed** — every node at the current state, the seed `set_cur_state`
+- **A failed solve is retried once from a cold seed** — only if no step of the frame succeeded; a refinement step failing after
+  an earlier one succeeded keeps that step's plan, which is closer to the converged one than a cold start or the held plan. The
+  retry's seed is every node at the current state, the seed `set_cur_state`
   already uses after a speed jump — before upstream's reset, which zeroes the plan and `a_prev`: `get_accel_from_plan`
   read the failed frame as exactly 0 m/s^2 and `A_CHANGE_COST` then held the next plans near zero, so one forced failure
   mid-stop took the lead candidate from -1.95 to 0.00, and 0.45 s later it was back only to -1.34. `solver.reset()`
@@ -41,20 +43,30 @@ MOONPILOT_MPC_STEP_TOL = 1e-2  # m/s and m/s^2: a step that moves no planned spe
 MOONPILOT_MPC_HOLD_T = 0.5  # s a failing solver may run on the last plan before upstream's reset
 
 
-def _plan(solver, n):
-  return np.array([solver.get(i, 'x')[1:] for i in range(n + 1)])
+def _snapshot(solver, n):
+  return [solver.get(i, 'x') for i in range(n + 1)], [solver.get(i, 'u') for i in range(n)]
 
 
 def _iterate(solver, n):
+  """Steps until the plan settles. A step that fails after one succeeded this frame leaves the last good iterate in the
+  solver and is not a failure: it is the plan the steps so far reached, where a retry or the held plan is worse."""
   status = solver.solve()
   solve_time = float(solver.get_stats('time_tot')[0])
-  prev = _plan(solver, n)
+  if status != ACADOS_SUCCESS:
+    return status, solve_time
+  x, u = _snapshot(solver, n)
+  prev = np.array([xi[1:] for xi in x])
   for _ in range(MOONPILOT_MPC_MAX_STEPS - 1):
-    if status != ACADOS_SUCCESS:
-      break
     status = solver.solve()
     solve_time += float(solver.get_stats('time_tot')[0])
-    plan = _plan(solver, n)
+    if status != ACADOS_SUCCESS:
+      for i, xi in enumerate(x):
+        solver.set(i, 'x', xi)
+      for i, ui in enumerate(u):
+        solver.set(i, 'u', ui)
+      return ACADOS_SUCCESS, solve_time
+    x, u = _snapshot(solver, n)
+    plan = np.array([xi[1:] for xi in x])
     if np.max(np.abs(plan - prev)) < MOONPILOT_MPC_STEP_TOL:
       break
     prev = plan

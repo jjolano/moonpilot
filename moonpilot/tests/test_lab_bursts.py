@@ -4,7 +4,7 @@ import numpy as np
 
 from moonpilot.lab import burst_starts
 from moonpilot.lab.bursts import _transition
-from moonpilot.lab.ramp import _launch_stages
+from moonpilot.lab.ramp import _launch_stages, _rest_launches
 
 N, LEAD_IN, K = 100, 40, 300  # a burst second, the delay lead-in and the burst start, in 100 Hz frames
 
@@ -66,6 +66,21 @@ class TestLaunchStages(unittest.TestCase):
   def test_a_plan_already_asking_when_the_hold_begins_is_censored(self):
     rows, censored = _launch_stages(self._hold(plan_at=0.0))
     self.assertEqual((len(rows), censored), (0, 1))
+
+
+class TestRestLaunches(unittest.TestCase):
+  def _launches(self, v, ok, n=0):
+    return _rest_launches(np.arange(len(v)) * 0.01, np.asarray(v, dtype=float), np.asarray(ok, dtype=bool), np.zeros(len(v)), 0.01, n)
+
+  def test_a_clean_launch_is_its_first_moving_frame(self):
+    self.assertEqual(self._launches([0.0] * 100 + [0.5] * 5, [True] * 105), [100])
+
+  def test_a_standstill_that_runs_to_the_end_of_the_log_is_not_a_launch(self):
+    self.assertEqual(self._launches([0.0] * 100, [True] * 100), [])
+
+  def test_a_hold_ended_by_the_driver_is_not_a_launch(self):
+    ok = [True] * 100 + [False] * 5
+    self.assertEqual(self._launches([0.0] * 105, ok), [])
 
 
 if __name__ == "__main__":

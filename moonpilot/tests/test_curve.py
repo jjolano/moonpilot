@@ -11,6 +11,7 @@ conservative.
 
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -25,6 +26,7 @@ from moonpilot.curve import (
   MOONPILOT_CURVE_A_LAT_MIN,
   MOONPILOT_CURVE_ACCEL_MIN,
   MOONPILOT_CURVE_BIAS_MAX,
+  MOONPILOT_CURVE_BIAS_T,
   MOONPILOT_CURVE_BIAS_MIN_LAT_ACCEL,
   MOONPILOT_CURVE_BIAS_MIN_SAMPLES,
   MOONPILOT_CURVE_BIAS_RC,
@@ -44,6 +46,7 @@ from moonpilot.curve import (
   curve_accel,
   curve_targets,
   hold_speed,
+  jerk_ceiling_speed,
   lat_accel_budget,
   lat_accel_hold,
   predicted_lat_accel,
@@ -234,6 +237,27 @@ class TestCurveTargets(unittest.TestCase):
     self.assertLess(len(target.x), len(X_IDXS))
     self.assertTrue(np.all(np.isfinite(target.x)) and np.all(np.isfinite(target.v)))
 
+  def test_the_path_is_measured_along_the_road_not_along_the_heading(self):
+    """A tight left-hand clothoid, `dk/ds = 1e-3` from 0.02 1/m: its forward projection runs 14 % short of its length
+    over the previewed 30 m, and both the distance to brake in and the curvature's rate are per meter of road."""
+    s = 1.5 * np.arange(len(X_IDXS))
+    fine = np.linspace(0.0, s[-1], 20001)
+    heading = 0.02 * fine + 0.5 * 1e-3 * fine**2
+    px = np.interp(s, fine, np.concatenate(([0.0], np.cumsum(np.cos(heading[1:]) * np.diff(fine)))))
+    py = np.interp(s, fine, np.concatenate(([0.0], np.cumsum(np.sin(heading[1:]) * np.diff(fine)))))
+    model = _path(0.02 + 1e-3 * s, v_path=10.0, x=px)
+    model.position.y = py.tolist()
+    keep = T_IDXS <= MOONPILOT_CURVE_PREVIEW_T
+    self.assertGreater(float((s[keep][-1] - px[keep][-1]) / s[keep][-1]), 0.1, "the fixture does not curve enough to tell them apart")
+    np.testing.assert_allclose(_targets(model, True).x, s[keep], rtol=2e-3)
+    with mock.patch("moonpilot.curve.jerk_ceiling_speed", wraps=jerk_ceiling_speed) as ceiling:
+      _targets(model, True)
+    np.testing.assert_allclose(ceiling.call_args.args[1], s[keep], rtol=2e-3)
+    # the ceiling itself: a linear ramp in path length reads its own slope, where the projection over-reads it
+    k = 0.02 + 1e-3 * s[keep]
+    self.assertAlmostEqual(float(jerk_ceiling_speed(k, s[keep])[-3]), (MOONPILOT_CURVE_J_LAT / 1e-3) ** (1.0 / 3.0), delta=1e-6)
+    self.assertLess(float(jerk_ceiling_speed(k, px[keep])[-3]), 0.9 * float(jerk_ceiling_speed(k, s[keep])[-3]))
+
   def test_the_scale_slows_the_target(self):
     curv = 0.004
     plain = float(_targets(_path(curv), True).v[0])
@@ -409,6 +433,47 @@ class TestLatAccelBiasEstimator(unittest.TestCase):
     est.update(2.0, 5.0, True)  # the measurement that pairs with the spike
     self.assertEqual(est.samples, 1)
     self.assertAlmostEqual(est.estimate, 5.0 / 5.0, delta=1e-12)
+
+  def test_stamped_pairing_scores_the_prediction_made_about_the_measurement_moment(self):
+    """The true lateral accel swings over a 3 s period; each frame predicts it 1 s ahead. Planner ticks drop out (100 ms
+    at a time) and the measurement is stamped 40 ms after the frame, as transport makes it: every stamped pair is
+    the right 1 s, so the ratio is 1.0, while the same stream paired by update count reads 1.04."""
+    def a_true(t):
+      return 4.0 + 3.0 * math.sin(2.0 * math.pi * t / 3.0)
+
+    ticks = [100.0 + DT_MDL * k for k in range(1200) if k % 7 not in (3, 4)]
+    est, counted = LatAccelBiasEstimator(), LatAccelBiasEstimator()
+    for t in ticks:
+      est.update(a_true(t + 1.0), a_true(t + 0.04), True, capture_t=t, measured_t=t + 0.04)
+      counted.update(a_true(t + 1.0), a_true(t + 0.04), True)
+    self.assertGreater(est.samples, 300)
+    self.assertAlmostEqual(est.estimate, 1.0, delta=0.005)
+    self.assertGreater(abs(counted.estimate - 1.0), 0.02, "the fixture no longer separates the two pairings")
+
+  def test_stamped_pairing_skips_a_measurement_with_no_prediction_near_it(self):
+    est = LatAccelBiasEstimator()
+    for k in range(10):
+      est.update(2.0, 5.0, True, capture_t=100.0 + DT_MDL * k, measured_t=100.0 + DT_MDL * k)
+    self.assertEqual(est.samples, 0)  # nothing is a second old yet
+    est.update(2.0, 5.0, True, capture_t=100.5, measured_t=100.0 + MOONPILOT_CURVE_BIAS_T)
+    self.assertEqual(est.samples, 1)
+    # the same measurement again is not a second sample, nor is one with no frame a second before it
+    est.update(2.0, 5.0, True, capture_t=100.55, measured_t=100.0 + MOONPILOT_CURVE_BIAS_T)
+    est.update(2.0, 5.0, True, capture_t=100.6, measured_t=103.0)
+    self.assertEqual(est.samples, 1)
+
+  def test_a_missing_stamp_is_the_update_count_pairing(self):
+    for stamps in ({"capture_t": 100.0}, {"measured_t": 100.0}, {"capture_t": None, "measured_t": None},
+                   {"capture_t": float("nan"), "measured_t": 100.0}):
+      with self.subTest(**stamps):
+        est = LatAccelBiasEstimator()
+        est.update(5.0, 5.0, True, **stamps)
+        for _ in range(est.delay_frames - 1):
+          est.update(2.0, 5.0, True, **stamps)
+        self.assertEqual(est.samples, 0)
+        est.update(2.0, 5.0, True, **stamps)
+        self.assertEqual(est.samples, 1)
+        self.assertAlmostEqual(est.estimate, 1.0, delta=1e-12)
 
   def test_the_model_grid_is_the_paths_own(self):
     """The target arrays are indexed on the model's grid, which is what makes `x` a distance rather

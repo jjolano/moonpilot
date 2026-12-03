@@ -43,10 +43,11 @@ def free_bytes() -> int:
     return 0
 
 
-def capacity_reason(declared_bytes: int) -> str | None:
+def capacity_reason(declared_bytes: int, largest_bytes: int | None = None) -> str | None:
   """Why a package cannot be fetched now, or None. Called before any work starts, so a refusal is
-  a driver-visible sentence and never a download that dies at 90 %."""
-  if declared_bytes > MAX_ARTIFACT_BYTES:
+  a driver-visible sentence and never a download that dies at 90 %. The per-artifact ceiling is
+  for the largest member (the total if not given); the package total drives the space checks."""
+  if (declared_bytes if largest_bytes is None else largest_bytes) > MAX_ARTIFACT_BYTES:
     return TOO_LARGE
   # Three copies while it is in flight: the staging file, the digest-cache hard link and the build
   # output, none of which can be assumed to share blocks.

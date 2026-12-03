@@ -34,8 +34,8 @@ from tinygrad.tensor import Tensor
 
 from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
-from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_curvature_from_plan, should_stop, smooth_value
+from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS, MIN_LAT_CONTROL_SPEED
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser, safe_exp, sigmoid
@@ -216,17 +216,30 @@ class DriverRuntime:
   def get_action(self, model_output: dict[str, np.ndarray], prev_action, lat_action_t: float, long_action_t: float, v_ego: float):
     if self.action_contract == modelprotocols.ACTION_CURVATURE_100 and "action" in model_output:
       return self._action_from_curvature_100(model_output, prev_action, v_ego)
-    # `plan` and `lateral-accel` are both upstream's own function: it branches on the presence of an
-    # `action` slice and decodes `plan` otherwise.
-    from openpilot.selfdrive.modeld.modeld import get_action_from_model
-
-    return get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+    # Upstream's `get_action_from_model`, with this build's smoothing taus instead of the module
+    # constants (it reads those directly, so it cannot be called here).
+    lat_smooth, long_smooth = self.smoothness
+    if "action" not in model_output:
+      plan = model_output["plan"][0]
+      desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], ModelConstants.T_IDXS, action_t=long_action_t)
+      desired_curvature = get_curvature_from_plan(plan[:, Plan.T_FROM_CURRENT_EULER][:, 2], plan[:, Plan.ORIENTATION_RATE][:, 2],
+                                                  ModelConstants.T_IDXS, v_ego, lat_action_t)
+    else:
+      desired_accel = model_output["action"][0, 1]
+      desired_curvature = model_output["action"][0, 0] / (max(2.5, v_ego))**2
+    stop = should_stop(v_ego, desired_accel)
+    desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, long_smooth)
+    if v_ego > MIN_LAT_CONTROL_SPEED:
+      desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_smooth)
+    else:
+      desired_curvature = prev_action.desiredCurvature
+    return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
 
   def _action_from_curvature_100(self, model_output: dict[str, np.ndarray], prev_action, v_ego: float):
     """`openpilot@9757bf109e0673eb7481246d7dad91b3a70b51e9`'s decode, verbatim: the head's first
     column is a curvature times a hundred, not a lateral acceleration."""
     lat_smooth, long_smooth = self.smoothness
-    unscaled_curvature, desired_accel = model_output["action"][0]
+    unscaled_curvature, desired_accel = model_output["action"][0][:2]  # an old split head can be wider than two columns
     desired_curvature = unscaled_curvature / 100
     should_stop = v_ego < MIN_LAT_CONTROL_SPEED and desired_accel < 0.1
 

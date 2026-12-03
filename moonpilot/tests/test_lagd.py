@@ -11,6 +11,7 @@ from moonpilot.lagd import (
   MOONPILOT_LAT_LAG_KEY,
   MOONPILOT_LAT_LAG_MAX_APPLIED,
   MoonpilotLagEstimator,
+  applied_lat_delay,
   cached_lag_blocks,
 )
 from moonpilot.tests.fakes import FakeParams
@@ -61,7 +62,8 @@ class TestLagd(unittest.TestCase):
     fork_msg, stock_msg = fork.get_msg(True).lateralDelay, stock.get_msg(True).lateralDelay
     self.assertEqual(fork_msg.status, "estimated")
     self.assertAlmostEqual(np.mean(fork_msg.points), 7 * DT, delta=0.01)  # the learner sees the true 0.35 s
-    self.assertEqual(fork_msg.lateralDelay, MOONPILOT_LAT_LAG_MAX_APPLIED)  # what consumers apply is capped
+    self.assertAlmostEqual(fork_msg.lateralDelay, 7 * DT, delta=0.01)  # torqued reads the measured delay, uncapped
+    self.assertEqual(applied_lat_delay(fork_msg.lateralDelay), MOONPILOT_LAT_LAG_MAX_APPLIED)  # what controlsd and modeld apply
     self.assertEqual(stock_msg.status, "unestimated")
 
   def test_below_the_speed_gate_nothing_is_learned(self):
@@ -69,7 +71,8 @@ class TestLagd(unittest.TestCase):
     _feed(est, v_ego=9.0)
     msg = est.get_msg(True).lateralDelay
     self.assertEqual(msg.status, "unestimated")
-    self.assertAlmostEqual(msg.lateralDelay, min(0.12 + 0.2, MOONPILOT_LAT_LAG_MAX_APPLIED), delta=1e-6)
+    self.assertAlmostEqual(msg.lateralDelay, 0.12 + 0.2, delta=1e-6)  # upstream's initial lag, published as is
+    self.assertEqual(applied_lat_delay(msg.lateralDelay), MOONPILOT_LAT_LAG_MAX_APPLIED)
 
   def test_the_cache_restores_the_blocks_not_their_mean(self):
     blocks = [0.20, 0.22, 0.24, 0.21, 0.23]  # under the applied cap, so the mean is what is published
@@ -88,13 +91,15 @@ class TestLagd(unittest.TestCase):
     self.assertAlmostEqual(ld.lateralDelay, np.mean(blocks), delta=1e-6)
     self.assertAlmostEqual(ld.lateralDelayEstimateStd, np.std(blocks), delta=1e-6)  # the spread survives a boot
 
-  def test_the_applied_delay_never_exceeds_the_cap_but_the_blocks_do(self):
+  def test_the_published_delay_is_uncapped_and_the_applied_one_is_not(self):
     blocks = [0.40, 0.42, 0.44, 0.41, 0.43]
     est = MoonpilotLagEstimator(_cp(), DT)
     est.restore(blocks)
     ld = est.get_msg(True).lateralDelay
     self.assertEqual(ld.status, "estimated")
-    self.assertEqual(ld.lateralDelay, MOONPILOT_LAT_LAG_MAX_APPLIED)
+    self.assertAlmostEqual(ld.lateralDelay, np.mean(blocks), delta=1e-6)
+    self.assertEqual(applied_lat_delay(ld.lateralDelay), MOONPILOT_LAT_LAG_MAX_APPLIED)
+    self.assertEqual(applied_lat_delay(0.2), 0.2)  # under the cap it is the published value
     np.testing.assert_allclose(list(ld.points), blocks, atol=1e-6)
 
   def test_a_full_ring_retires_its_oldest_block(self):

@@ -19,8 +19,9 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.tools.lib.logreader import LogReader
 
 from moonpilot.curvature import MOONPILOT_PREVIEW_MIN_SPEED, PathSmooth, curvature_reference
-from moonpilot.features import PATH_SMOOTH, STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION
+from moonpilot.features import PATH_SMOOTH, STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, car_reason
 from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, lag_s, param_index, predates, reversals_per_s, runs
+from moonpilot.lagd import applied_lat_delay
 from moonpilot.latcontrol import MOONPILOT_FRICTION_RISE, MoonpilotLatControlTorque
 from moonpilot.lab.routes import LURCH_EVENT, add_routes_arg
 
@@ -116,7 +117,8 @@ def replay_torque(d: dict[str, np.ndarray], cfg: TorqueConfig, lac_out: list | N
   """The fork torque controller's output per frame (carControl's sign), driven the way controlsd drives it.
   Pass `lac_out` to collect each frame's torque log."""
   CP = decode_car_params(d["cp"].tobytes())
-  lac = MoonpilotLatControlTorque(CP, interfaces[CP.carFingerprint](CP), DT_CTRL, cfg.hysteresis, cfg.damping_t, cfg.friction_rise,
+  damping_t = cfg.damping_t if car_reason(STEER_DAMPING, CP) is None else 0.0  # as `moonpilot_latcontrol`: D needs a signed rate sensor
+  lac = MoonpilotLatControlTorque(CP, interfaces[CP.carFingerprint](CP), DT_CTRL, cfg.hysteresis, damping_t, cfg.friction_rise,
                                   cfg.low_speed_friction)
   VM = VehicleModel(CP)
   out = np.zeros(len(d["t"]))
@@ -130,7 +132,7 @@ def replay_torque(d: dict[str, np.ndarray], cfg: TorqueConfig, lac_out: list | N
     CS = SimpleNamespace(vEgo=d["v_ego"][k], steeringAngleDeg=d["angle"][k], steeringRateDeg=d["rate"][k], steeringPressed=bool(d["pressed"][k]))
     lp = SimpleNamespace(angleOffsetDeg=d["angle_offset"][k], roll=d["roll"][k])
     out[k], _, torque_log = lac.update(active, CS, VM, lp, bool(d["steer_limited"][k]), float(d["curvature"][k]), False,
-                                       float(d["lat_delay"][k]) + cfg.delay_offset)
+                                       applied_lat_delay(float(d["lat_delay"][k])) + cfg.delay_offset)
     if lac_out is not None:
       lac_out.append(torque_log)
   return out
@@ -153,7 +155,7 @@ def model_at(d: dict[str, np.ndarray], i: int) -> SimpleNamespace:
 
 
 def reference_at(d: dict[str, np.ndarray], k: int, i: int, request: float, *, lookahead=None, lead: float = 0.0) -> float:
-  return curvature_reference(model_at(d, i), request, v_ego=float(d["v_ego"][k]), lat_delay=float(d["lat_delay"][k]),
+  return curvature_reference(model_at(d, i), request, v_ego=float(d["v_ego"][k]), lat_delay=applied_lat_delay(float(d["lat_delay"][k])),
                              model_recv_time=float(d["m_t"][i]), now=float(d["now"][k]), model_valid=bool(d["m_valid"][i]),
                              lookahead=lookahead, lead=lead)
 

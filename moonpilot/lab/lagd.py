@@ -12,7 +12,7 @@ from openpilot.selfdrive.locationd.helpers import Pose, PoseCalibrator
 from openpilot.selfdrive.locationd.lagd import LateralLagEstimator, MAX_LAG, MIN_LAG
 from openpilot.tools.lib.logreader import LogReader
 
-from moonpilot.lagd import MoonpilotLagEstimator
+from moonpilot.lagd import MoonpilotLagEstimator, applied_lat_delay
 from moonpilot.lab import DEFAULT_ROOT, cached, decode_car_params, drive_config, expand, lag_s
 from moonpilot.lab.lateral import action, extract as lateral_extract
 from moonpilot.lab.routes import add_routes_arg
@@ -72,7 +72,10 @@ def _replay(route: str, root: str, stock: bool = False, band: tuple[float, float
       continue
     msg = getattr(messaging.log_from_bytes(d["blob"][d["offset"][i]:d["offset"][i + 1]].tobytes()), which)
     if which == "lateralDelay":
-      logged.append((float(msg.lateralDelay), float(msg.lateralDelayEstimate), int(msg.validBlocks), int(msg.version)))
+      # What the drive applied: routes logged before the fork stopped capping the published value carry it capped already,
+      # later ones uncapped, and the cap is idempotent. Stock (version 1) was never capped.
+      lag = applied_lat_delay(float(msg.lateralDelay)) if msg.version == 1000 else float(msg.lateralDelay)
+      logged.append((lag, float(msg.lateralDelayEstimate), int(msg.validBlocks), int(msg.version)))
       continue
     learner.handle_log(t * 1e-9, which, msg)
     if which == "deviceMotion":
@@ -81,9 +84,9 @@ def _replay(route: str, root: str, stock: bool = False, band: tuple[float, float
       if updates % 5 == 0:
         learner.update_estimate()
   out = learner.get_msg(True).lateralDelay
-  # The same learner through upstream's get_msg: what the fork would apply without MOONPILOT_LAT_LAG_MAX_APPLIED.
-  uncapped = LateralLagEstimator.get_msg(learner, True).lateralDelay.lateralDelay
-  return {"est": float(out.lateralDelayEstimate), "applied": float(out.lateralDelay), "uncapped": float(uncapped),
+  # The fork publishes upstream's value; controlsd and modeld apply it through applied_lat_delay.
+  applied = float(out.lateralDelay) if stock else applied_lat_delay(float(out.lateralDelay))
+  return {"est": float(out.lateralDelayEstimate), "applied": applied, "uncapped": float(out.lateralDelay),
           "valid": int(out.validBlocks), "blocks": _blocks(learner), "logged": logged, "commit": drive_config(route, root)[0]}
 
 

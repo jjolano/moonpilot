@@ -75,7 +75,7 @@ class PoseTracker:
 
 
   def push_odom(self, mono_time: float, v_forward: float, yaw_rate: float, v_lateral: float = 0.0) -> None:
-    """One body-frame step at the odometry's pose time (seconds, monotonic)."""
+    """One body-frame step at the odometry's pose time (seconds, monotonic); yaw_rate CCW and v_lateral left-positive."""
     if not all(math.isfinite(v) for v in (mono_time, v_forward, yaw_rate, v_lateral)):
       return
     if self.t is None:
@@ -143,8 +143,10 @@ class PoseTracker:
     return True
 
 def push_odometry_sample(tracker, sample) -> None:
+  # cameraOdometry is forward-right-down (log.capnp, common/transformations/README.md): a right turn is +rot[2] and a
+  # rightward slide +trans[1]. The tracker is ENU, CCW/left-positive, so both flip here, at the boundary.
   tracker.push_odom(sample.mono_time, v_forward=sample.v_ego if sample.v_ego is not None else float(sample.trans[0]),
-                    yaw_rate=float(sample.rot[2]), v_lateral=float(sample.trans[1]))
+                    yaw_rate=-float(sample.rot[2]), v_lateral=-float(sample.trans[1]))
 
 
 def fill_ego_pose(message, tracker: PoseTracker, now: float) -> None:

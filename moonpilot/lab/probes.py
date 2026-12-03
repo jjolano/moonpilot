@@ -56,9 +56,9 @@ def _scorecard_checks(results, hard_rows):
       else:
         gap = float(np.nanmedian(launch["gap"]))
         add(f"{split} launch gap", gap >= 3.0, f"{gap:.2f} m at 6-8 s")
-        release = np.nanmedian(launch["x"][launch["keep"], 3])
-        ask = np.nanmedian(launch["ask"])
-        add(f"{split} launch ask", ask <= release + 0.5, f"{ask:.2f} s vs release {release:.2f} s")
+        release, ask = (_nanmedian(x) for x in (launch["x"][launch["keep"], 3], launch["ask"]))
+        add(f"{split} launch ask", ask <= release + 0.5 if math.isfinite(ask) and math.isfinite(release) else None,
+            f"{ask:.2f} s vs release {release:.2f} s")
 
   for _, a_brake, gap, _, fcw in hard_rows:
     if a_brake == -3.5:
@@ -66,6 +66,12 @@ def _scorecard_checks(results, hard_rows):
     else:
       add(f"hard brake FCW {a_brake:+.1f}", math.isfinite(fcw), f"FCW {fcw:.2f} s")
   return checks
+
+
+def _nanmedian(x) -> float:
+  """`np.nanmedian`, NaN rather than a RuntimeWarning when nothing is left."""
+  x = np.asarray(x, dtype=float)
+  return float(np.nanmedian(x)) if (~np.isnan(x)).any() else math.nan
 
 
 def _adversarial(args):

@@ -2,6 +2,7 @@ import math
 import unittest
 from itertools import pairwise
 
+import numpy as np
 from openpilot.common.realtime import DT_MDL
 
 from moonpilot.longitudinal import LeadState, LongitudinalPlanSource
@@ -49,6 +50,41 @@ class TestLongitudinalComfortJerkEstimator(unittest.TestCase):
     estimator = self._run(1.0, noise=0.005)
     self.assertEqual(estimator.status, "estimated")
     self.assertAlmostEqual(estimator.applied(), 1.0, places=3)
+
+  def test_a_noisy_unit_gain_plant_is_not_tightened(self):
+    """±0.015 m/s^2 of aEgo noise on a unit-gain plant. Gating on the realized slope as well as the command selected the
+    upward noise (0.962), and the tightened ramps then fell under the gate and learning stopped."""
+    rng = np.random.default_rng(0)
+    estimator = LongitudinalComfortJerkEstimator()
+    delay_frames = 3
+    command = [0.75 + 0.75 * math.sin(2.0 * math.pi * i / 40.0) for i in range(4000)]
+    for i, cmd in enumerate(command):
+      actual = command[i - delay_frames] + rng.uniform(-0.015, 0.015) if i >= delay_frames else 0.0
+      estimator.update(cmd, actual, delay_frames * DT_MDL, True)
+    self.assertEqual(estimator.status, "estimated")
+    self.assertAlmostEqual(estimator.estimate, 1.0, delta=0.01)
+    self.assertAlmostEqual(estimator.applied(), 1.0, delta=0.01)
+
+  def test_a_tightened_scale_recovers_when_the_plant_is_unit_gain(self):
+    """Seeded at 0.8, the unit-gain plant moves the scale back toward 1.0: the selection is on the command alone, so the
+    tightened state keeps getting evidence."""
+    estimator = LongitudinalComfortJerkEstimator()
+    estimator.seed(0.8, MOONPILOT_LONG_JERK_MIN_SAMPLES)
+    self.assertAlmostEqual(estimator.applied(), 0.8, delta=1e-9)
+    delay_frames = 3
+    command = [0.75 + 0.75 * math.sin(2.0 * math.pi * i / 40.0) for i in range(2000)]
+    for i, cmd in enumerate(command):
+      estimator.update(cmd, command[i - delay_frames] if i >= delay_frames else 0.0, delay_frames * DT_MDL, True)
+    self.assertGreater(estimator.applied(), 0.99)
+
+  def test_a_slow_ramp_a_tightened_scale_produces_still_teaches(self):
+    """The slowest comfort ramp at the floor of the scale (0.25 m/s^3 * 0.5) is above the command gate."""
+    estimator = LongitudinalComfortJerkEstimator()
+    delay_frames = 3
+    command = [0.125 * i * DT_MDL for i in range(400)]
+    for i, cmd in enumerate(command):
+      estimator.update(cmd, command[i - delay_frames] if i >= delay_frames else 0.0, delay_frames * DT_MDL, True)
+    self.assertGreater(estimator.samples, 300)
 
   def test_invalid_stretch_clears_pairing_history(self):
     estimator = LongitudinalComfortJerkEstimator()

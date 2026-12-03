@@ -16,6 +16,8 @@ The pickle round trip checks the fork's writer against the runtime's reader.
 
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -83,13 +85,37 @@ class TestActionConventions(unittest.TestCase):
     self.assertAlmostEqual(current.desiredCurvature, 42.0 / (20.0**2), places=6)
     self.assertNotAlmostEqual(current.desiredCurvature, old.desiredCurvature, places=3)
 
-  def test_the_current_function_carries_the_plan_contract_too(self):
-    # `plan` and `lateral-accel` both end in upstream's function; what this pins is that the runtime
-    # does not re-implement it, and that a plan with no `action` slice still decodes.
-    runtime = driver_runtime("plan")
-    with mock.patch("openpilot.selfdrive.modeld.modeld.get_action_from_model", return_value="upstream") as upstream:
-      self.assertEqual(runtime.get_action({"plan": flat_plan()}, PrevAction(), 0.1, 0.1, 5.0), "upstream")
-    self.assertEqual(upstream.call_count, 1)
+  def test_plan_decode_uses_the_builds_smoothing(self):
+    from openpilot.selfdrive.controls.lib.drive_helpers import get_curvature_from_plan, smooth_value
+    from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+
+    plan = flat_plan()
+    prev = PrevAction(curvature=0.01)
+    raw = get_curvature_from_plan(plan[0][:, Plan.T_FROM_CURRENT_EULER][:, 2], plan[0][:, Plan.ORIENTATION_RATE][:, 2],
+                                  ModelConstants.T_IDXS, 5.0, 0.1)
+    self.assertNotAlmostEqual(raw, 0.01, places=3)
+    action = driver_runtime("plan", lat=0.1).get_action({"plan": plan}, prev, 0.1, 0.1, 5.0)
+    self.assertAlmostEqual(action.desiredCurvature, float(smooth_value(raw, 0.01, 0.1)), places=7)
+    # with no smoothing the raw decode reaches the message: upstream's constant (0.0) is not applied
+    self.assertAlmostEqual(driver_runtime("plan", lat=0.0).get_action({"plan": plan}, prev, 0.1, 0.1, 5.0).desiredCurvature, raw, places=7)
+
+  def test_with_upstreams_constants_the_decode_is_upstreams(self):
+    from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS, get_action_from_model
+
+    for output in ({"plan": flat_plan()}, {"plan": flat_plan(), "action": np.array([[0.7, -0.4]])}):
+      for v_ego in (0.1, 5.0):
+        prev = PrevAction(curvature=0.01, accel=0.2)
+        ours = driver_runtime("lateral-accel", lat=LAT_SMOOTH_SECONDS, long=LONG_SMOOTH_SECONDS).get_action(output, prev, 0.15, 0.2, v_ego)
+        upstream = get_action_from_model(output, prev, 0.15, 0.2, v_ego)
+        self.assertEqual((ours.desiredCurvature, ours.desiredAcceleration, ours.shouldStop),
+                         (upstream.desiredCurvature, upstream.desiredAcceleration, upstream.shouldStop))
+
+  def test_an_old_split_head_wider_than_two_columns_decodes(self):
+    # fixture 03a42d6f..: action slice [0, 4]
+    action = driver_runtime("curvature-100", lat=0.0, long=0.0)._action_from_curvature_100(
+      {"action": np.array([[42.0, -1.5, 9.0, 9.0]])}, PrevAction(), self.V_EGO)
+    self.assertAlmostEqual(action.desiredCurvature, 0.42, places=6)
+    self.assertAlmostEqual(action.desiredAcceleration, -1.5, places=6)
 
   def test_the_builds_smoothing_constants_are_applied(self):
     # 0.3 s of longitudinal smoothing means the first frame carries a fraction of the ask, which is
@@ -314,6 +340,117 @@ class TestBuildAgreement(unittest.TestCase):
     self.assertEqual(npy["prev_feat"].shape, (1, 512))
     self.assertEqual(frame_views["img"].shape, (4096,))
     self.assertIs(frame_views["img"].base, frame_views["big_img"].base)
+
+
+class TestSplitBuild(TempStoreMixin, unittest.TestCase):
+  """The split compile, with stand-in ONNX runners and warp: what is under test is the fork's own
+  queues, wrapper and `compile_jit` plumbing, which no other test reaches."""
+
+  FRAME_COPY = 96
+  VISION = {"img": [1, 12, 4, 4], "big_img": [1, 12, 4, 4]}
+  POLICY = {"desire_pulse": [1, 3, 2], "features_buffer": [1, 3, 4], "traffic_convention": [1, 2], "action_t": [1, 2]}
+
+  def compile(self, real_jit: bool):
+    from types import SimpleNamespace
+
+    from tinygrad.dtype import dtypes
+    from tinygrad.tensor import Tensor
+
+    from moonpilot import modelbuild
+
+    class FakeRunner:
+      def __init__(self, path):
+        self.is_vision = path == "vision"
+        self.graph_inputs = {} if self.is_vision else {name: SimpleNamespace(dtype=dtypes.float32) for name in TestSplitBuild.POLICY}
+
+      def __call__(self, inputs):
+        # every queue has to reach an output, or the JIT prunes its update
+        if self.is_vision:  # the newest warped pixels stand in for the hidden state
+          return {"out": (inputs["img"].flatten()[:4].cast(dtypes.float32) + inputs["big_img"].flatten()[:4].cast(dtypes.float32)).reshape(1, 4)}
+        return {"out": inputs["features_buffer"][:, -1, :].cat(inputs["desire_pulse"].flatten(1)[:, -1:], dim=1)}  # newest feature, newest desire
+
+    def fake_warp(tfm, big_tfm, frame, big_frame):
+      return Tensor.cat(frame[:96].reshape(1, 6, 4, 4), big_frame[:96].reshape(1, 6, 4, 4))
+
+    proto = modelprotocols.SPLIT_VISION_POLICY
+    interfaces = {
+      "vision": {"input_shapes": self.VISION, "slices": {"hidden_state": [0, 4]}},
+      "on_policy": {"input_shapes": self.POLICY, "slices": {"plan": [0, 4]}},
+    }
+    payload: dict = {"run_model": {}}
+    recorded: dict = {}
+    real_compile_jit = modelbuild.compile_jit
+
+    def record(jit, keys, make_queues):
+      recorded.update(jit=jit, keys=keys, make_queues=make_queues)
+      return real_compile_jit(jit, keys, make_queues) if real_jit else jit
+
+    with (
+      mock.patch("tinygrad.nn.onnx.OnnxRunner", FakeRunner),
+      mock.patch.object(modelbuild, "make_warp", lambda *args: fake_warp),
+      mock.patch.object(modelbuild, "get_nv12_info", lambda w, h: (1, 1, 1, 1)),
+      mock.patch.object(models, "nv12_copy_size", lambda *args: self.FRAME_COPY),
+      mock.patch.object(modelbuild, "compile_jit", record),
+    ):
+      modelbuild._compile_split(proto, {"vision": "vision", "on_policy": "policy"}, interfaces, {"frame_skip": 2}, [(8, 8)], payload)
+    return payload, recorded
+
+  def test_the_queue_factory_returns_queues_and_views(self):
+    from tinygrad.device import Device
+
+    payload, recorded = self.compile(real_jit=False)
+    queues, npy, frame_views = recorded["make_queues"](Device.DEFAULT)
+    self.assertEqual(sorted(queues), sorted(recorded["keys"]))
+    self.assertEqual(sum(view.size for view in npy.values()), payload["metadata"]["packed_npy_size"] // 4)
+    self.assertEqual(frame_views["img"].shape, (self.FRAME_COPY,))
+    self.assertEqual(queues["packed_npy_inputs"].shape, (payload["metadata"]["packed_npy_size"] + 2 * self.FRAME_COPY,))
+
+  def test_the_wrapper_takes_named_queues_and_samples_up_to_the_current_feature(self):
+    from tinygrad.device import Device
+
+    _, recorded = self.compile(real_jit=False)
+    queues, _npy, frame_views = recorded["make_queues"](Device.DEFAULT)
+    # `fn` is the TinyJit; its wrapped function is the run_policy under test, called by keyword
+    # exactly as `compile_jit` and the runtime call the jit.
+    run_policy = recorded["jit"].fxn
+    rng = np.random.default_rng(0)
+    for _ in range(8):
+      for view in frame_views.values():
+        view[:] = rng.integers(1, 256, size=view.shape, dtype=np.uint8)
+      vision_out, policy_out = (out.numpy() for out in run_policy(**{key: queues[key] for key in recorded["keys"]}))
+      self.assertTrue(np.array_equal(policy_out[:, :4], vision_out))  # the policy's newest feature is this frame's
+
+  def test_a_split_compile_reaches_the_jit_run(self):
+    payload, recorded = self.compile(real_jit=True)
+    self.assertTrue((8, 8) in payload["run_model"])
+    self.assertEqual(recorded["keys"], ["img_q", "big_img_q", "feat_q_0", "desire_q_0", "packed_npy_inputs"])
+
+  def test_the_feature_queue_ends_on_the_newest_feature(self):
+    from moonpilot import modelbuild
+
+    queues = modelbuild._split_queue_shapes({"img": [1, 12, 128, 256]}, [{"features_buffer": [1, 25, 512], "desire_pulse": [1, 25, 8]}], 4)
+    feat_q = {name: shape for name, shape, _dtype in queues}["feat_q_0"]
+    self.assertEqual(feat_q, [97, 1, 512])
+    # push-then-sample, as `run_policy` does: the sampled slots are 0, 4, ..., 96 of 97
+    buf = np.zeros(97)
+    for value in range(1, 200):
+      buf = np.append(buf[1:], value)
+      sampled = buf[::4]
+      self.assertEqual(len(sampled), 25)
+      self.assertEqual(sampled[-1], value)
+
+  def test_the_tinygrad_flags_are_set_before_tinygrad_is_imported(self):
+    code = """
+import platform
+platform.machine = lambda: 'aarch64'
+import moonpilot.modelbuild
+from tinygrad.helpers import IMAGE, FLOAT16, OPENPILOT_HACKS
+print(IMAGE.value, FLOAT16.value, OPENPILOT_HACKS.value)
+"""
+    env = {k: v for k, v in os.environ.items() if k not in ("DEV", "IMAGE", "FLOAT16", "OPENPILOT_HACKS", "NOLOCALS", "JIT_BATCH_SIZE")}
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), *(str(ROOT / sub) for sub in ("opendbc_repo", "msgq_repo", "tinygrad_repo", "rednose_repo"))])
+    out = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, check=True, timeout=120)
+    self.assertEqual(out.stdout.split()[-3:], ["1", "1", "1"])
 
 
 class TestSeamFallback(unittest.TestCase):

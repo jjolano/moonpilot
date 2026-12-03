@@ -16,7 +16,7 @@ from openpilot.common.swaglog import cloudlog
 from moonpilot import features
 from moonpilot.lead import LeadSlot
 from moonpilot.pose import PoseTracker, fill_ego_pose, push_odometry_sample
-from moonpilot.slam import PriorChannel, RotatingPoseWindow, device_from_calib, fill_ego_correction, invalid, odometry_sample, slam_node
+from moonpilot.slam import PriorChannel, RotatingPoseWindow, fill_ego_correction, invalid, odometry_sample, slam_node
 RADAR_LEAD_SLOT_COUNT = len(ModelConstants.LEAD_T_OFFSETS) - 1
 
 
@@ -27,7 +27,7 @@ def main() -> None:
   params = Params()
   gps_service = get_gps_location_service(params)
   sm = messaging.SubMaster(
-    ['modelV2', 'radarState', 'carState', 'cameraOdometry', 'extrinsicsCalibration', gps_service],
+    ['modelV2', 'radarState', 'carState', 'cameraOdometry', gps_service],
     poll='modelV2',
   )
   pm = messaging.PubMaster(['moonpilotState'])
@@ -53,9 +53,7 @@ def main() -> None:
       )
     sample = None
     if sm.updated['cameraOdometry']:
-      calibration = sm['extrinsicsCalibration']
-      rotation = device_from_calib(calibration.rpyCalib, sm.valid['extrinsicsCalibration'])
-      sample = odometry_sample(sm['cameraOdometry'], prior, rotation, sm.valid['cameraOdometry'])
+      sample = odometry_sample(sm['cameraOdometry'], prior, valid=sm.valid['cameraOdometry'])
       if sample is not None:
         push_odometry_sample(pose, sample)
 

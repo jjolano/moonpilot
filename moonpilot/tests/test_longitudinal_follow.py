@@ -5,6 +5,7 @@ were one file too many. The helpers are that file's, by the same convention `tes
 `test_longitudinal_features.py` already use.
 """
 
+import itertools
 import math
 import unittest
 from unittest import mock
@@ -265,3 +266,102 @@ class TestFollowPolicy(unittest.TestCase):
         tail = np.array(s["cmd"][int(np.argmin(s["cmd"])) :])
         redeepen = max(tail[i] - tail[i + 1 : i + 1 + round(2.0 / DT_MDL)].min() for i in range(len(tail) - round(2.0 / DT_MDL) - 1))
         self.assertLess(redeepen, 0.15)
+
+
+def _near():
+  return make_lead(24.0, 19.0)
+
+
+class TestPerLeadGap(unittest.TestCase):
+  """`time_gap`'s out-of-path relaxation belongs to lead0 alone: it must not shrink the gap held to an in-path lead1."""
+
+  def _commands(self, slot0, slot1, lead0, lead1, frames=40):
+    planner = make_planner()
+    out = []
+    for _ in range(frames):
+      planner.update(inputs(v_ego=20.0, v_cruise_kph=108.0, lead=lead0, lead_two=lead1, moonpilot_leads=[slot(slot0), slot(slot1)]))
+      out.append(planner.output_a_target)
+    return out
+
+  def test_lead1_keeps_the_base_gap_while_lead0_is_out_of_path(self):
+    far = make_lead(200.0, 25.0)  # harmless: only lead1 can bind
+    for slot1 in (1.0, 0.0):  # and lead1's own prediction is not read at all
+      with self.subTest(slot1=slot1):
+        relaxed = self._commands(0.0, slot1, far, _near())
+        base = self._commands(1.0, 1.0, far, _near())
+        np.testing.assert_allclose(relaxed, base, atol=1e-12)
+    self.assertLess(base[-1], -0.2)  # the scene does brake for lead1
+
+  def test_lead0_still_takes_the_relaxation(self):
+    far = make_lead(200.0, 25.0)
+    relaxed = self._commands(0.0, 1.0, _near(), far)
+    base = self._commands(1.0, 1.0, _near(), far)
+    self.assertGreater(relaxed[-1], base[-1] + 0.05)
+
+  def test_the_cruise_runway_uses_each_leads_own_gap(self):
+    """The runway cap reserves the lead's own headway: a gap in the lead's tuple decides it, the call's `t_follow` does not."""
+    cp, source = car_params(), longitudinal.LongitudinalPlanSource
+
+    def ask(t_follow, own):
+      lead = (source.lead1, 45.0, 20.0, 0.0, 2.0, 0.0, own)
+      return policy(20.0, [lead], 25.0, t_follow, False, None, 0.0, cp, -0.3, True)[0]
+
+    with mock.patch.object(longitudinal, "lead_accel", lambda *_, **__: math.inf):
+      self.assertNotEqual(ask(1.45, None), ask(0.5, None))  # the call's gap matters without one of its own
+      self.assertEqual(ask(1.45, 0.5), ask(0.5, None))
+      self.assertEqual(ask(0.5, 1.45), ask(1.45, None))
+
+
+class TestRadarAge(unittest.TestCase):
+  def test_a_radar_lead_is_aged_by_the_cars_radar_delay(self):
+    planner = make_planner()  # Honda: CP.radarDelay is 0.1
+    self.assertGreaterEqual(planner.lead_age(make_lead(30.0, 10.0), 0.0), 0.1 - 1e-9)
+    vision = make_lead(30.0, 10.0)
+    vision.radar = False
+    self.assertEqual(planner.lead_age(vision, 0.0), 0.0)
+
+  def test_the_delay_reaches_the_command_with_equal_stamps(self):
+    """Equal model and radar stamps: a radar lead at 30 m is planned like a vision lead `radarDelay` of its closing nearer."""
+    commands = []
+    for gap, radar in ((30.0, True), (30.0 - 10.0 * 0.1, False)):
+      planner = make_planner()
+      lead = make_lead(gap, 0.0)
+      lead.radar = radar
+      planner.update(inputs(v_ego=10.0, v_cruise_kph=72.0, lead=lead))
+      commands.append(planner.output_a_target)
+    self.assertAlmostEqual(commands[0], commands[1], delta=1e-9)
+
+
+class TestLeadProjection(unittest.TestCase):
+  """`lead_state_at` against fine numerical integration of a(s) = a0·exp(-tau·s²/2) over the horizon, speed clamped at rest."""
+
+  N = 250_000
+
+  def _reference(self, v0, a0, tau, t, decay):
+    s = np.linspace(0.0, t, self.N + 1)
+    d = np.maximum(s - (t - decay), 0.0)
+    a = a0 * np.exp(-tau * d**2 / 2.0)
+    v = v0 + np.concatenate(([0.0], np.cumsum(0.5 * (a[1:] + a[:-1]) * np.diff(s))))
+    v = np.maximum(v, 0.0)
+    return float(np.sum(0.5 * (v[1:] + v[:-1]) * np.diff(s))), float(v[-1])
+
+  def test_closed_form_matches_numerical_integration(self):
+    cases = itertools.product((20.0, 3.0, 1.0, 0.0), (-3.5, -2.0, -0.4, 0.0, 0.8, 2.5), (0.0, 0.2, 1.5, 6.0), (0.0, 0.3), (0.2, 0.5, 1.2, 2.5))
+    for v0, a0, tau, age, t in cases:
+      with self.subTest(v0=v0, a0=a0, tau=tau, age=age, t=t):
+        lead = make_lead(50.0, v0)
+        gap, v_end, a_end = longitudinal.lead_state_at(lead, t + age, 0.0, a0, tau, t)
+        x_ref, v_ref = self._reference(v0, a0, tau, t + age, t)
+        self.assertAlmostEqual(gap, 50.0 + x_ref, delta=1e-3)
+        self.assertAlmostEqual(v_end, v_ref, delta=1e-3)
+        self.assertAlmostEqual(a_end, a0 * math.exp(-tau * t**2 / 2.0), delta=1e-12)
+
+  def test_no_decay_horizon_is_the_whole_interval(self):
+    lead = make_lead(50.0, 10.0)
+    self.assertEqual(longitudinal.lead_state_at(lead, 1.5, 0.0, -1.0, 1.5), longitudinal.lead_state_at(lead, 1.5, 0.0, -1.0, 1.5, 1.5))
+
+  def test_a_lead_stopping_mid_horizon_travels_only_to_rest(self):
+    lead = make_lead(50.0, 3.0)
+    gaps = [longitudinal.lead_state_at(lead, t, 0.0, -3.5, 1.5)[0] for t in np.arange(0.1, 2.5, 0.1)]
+    self.assertTrue(all(later >= earlier - 1e-12 for earlier, later in itertools.pairwise(gaps)))
+    self.assertEqual(longitudinal.lead_state_at(lead, 2.5, 0.0, -3.5, 1.5)[1], 0.0)

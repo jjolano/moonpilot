@@ -15,18 +15,20 @@ import numpy as np
 from opendbc.car.interfaces import ACCEL_MIN
 
 
-from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 
 MOONPILOT_LONG_JERK_SCALE_KEY = "MoonpilotLongJerkScale"
 MOONPILOT_LONG_JERK_SCALE_MIN = 0.5  # never make the comfort ramp less than half its validated value
 MOONPILOT_LONG_JERK_SCALE_MAX = 1.0  # calibration can tighten only; it cannot raise a limit
-MOONPILOT_LONG_JERK_RC = 20.0  # s; a trusted estimate moves slowly against noisy aEgo derivatives
+MOONPILOT_LONG_JERK_RC = 20.0  # s; evidence forgetting time constant, slow against noisy aEgo derivatives
 MOONPILOT_LONG_JERK_WINDOW = 0.15  # s; slope span, longer than one noisy 20 Hz difference
-MOONPILOT_LONG_JERK_EXCITATION = 0.5  # m/s^3; both command and realized slopes must clear the noise floor
+# m/s^3; a command ramp teaches only above this. The gate is on the command alone — the realized slope is the noisy variable
+# and selecting on it biases the gain upward — and it sits below the slowest tightened ramp (RAMP_V[0] 0.25 at SCALE_MIN 0.5 =
+# 0.125) so a tightened scale keeps getting evidence and can recover.
+MOONPILOT_LONG_JERK_EXCITATION = 0.1
 MOONPILOT_LONG_JERK_MIN_SAMPLES = 100  # paired ramps before the scale is applied
 MOONPILOT_LONG_JERK_COMFORT_ACCEL = -2.0  # m/s^2; do not learn across the emergency ramp
-MOONPILOT_LONG_JERK_MAX_RATIO = 4.0  # reject an acceleration-sensor spike rather than over-tighten forever
+MOONPILOT_LONG_JERK_MAX_RATIO = 4.0  # bound one acceleration-sensor spike's pull on the gain to this many commanded slopes
 
 
 MOONPILOT_JERK_LAUNCH_V = [1.3, 2.1]  # m/s^3
@@ -101,7 +103,11 @@ def jerk_limit(a_cmd, a_prev, dt, v_ego, comfort_scale=1.0, lead_braking=False, 
     up = min(up, MOONPILOT_JERK_EASE_LEAD_BRAKING)
   return float(np.clip(a_cmd, a_prev - down * dt, a_prev + up * dt))
 class LongitudinalComfortJerkEstimator:
-  """Learn a command-to-road jerk ratio from valid positive acceleration ramps."""
+  """Learn a command-to-road jerk gain from valid positive acceleration ramps.
+
+  The gain is the exponentially forgotten regression of realized slope on commanded slope through the origin,
+  `Σ cmd·act / Σ cmd²`: the command is the regressor and is selected on, the noisy realized slope is only the response,
+  so the statistic is unbiased under zero-mean noise. The scale is its reciprocal, clipped."""
 
   def __init__(self, dt: float = DT_MDL):
     self.dt = float(dt)
@@ -110,12 +116,16 @@ class LongitudinalComfortJerkEstimator:
     self.commands: deque[float] = deque(maxlen=self.history_len)
     self.actuals: deque[float] = deque(maxlen=self.history_len)
     self.comfort: deque[bool] = deque(maxlen=self.history_len)
-    self.filter = FirstOrderFilter(1.0, MOONPILOT_LONG_JERK_RC, self.dt)
+    self.decay = math.exp(-self.dt / MOONPILOT_LONG_JERK_RC)
+    self.cmd_cmd = 0.0
+    self.cmd_act = 0.0
     self.samples = 0
 
   def seed(self, scale: float, samples: int) -> None:
-    self.filter.x = min(max(float(scale), MOONPILOT_LONG_JERK_SCALE_MIN), MOONPILOT_LONG_JERK_SCALE_MAX)
-    self.filter.initialized = True
+    """Resume a persisted scale as the evidence of `MIN_SAMPLES` ramps at 0.5 m/s^3, forgotten like any other."""
+    scale = min(max(float(scale), MOONPILOT_LONG_JERK_SCALE_MIN), MOONPILOT_LONG_JERK_SCALE_MAX)
+    self.cmd_cmd = MOONPILOT_LONG_JERK_MIN_SAMPLES * 0.5 ** 2
+    self.cmd_act = self.cmd_cmd / scale
     self.samples = int(samples)
 
   def restore(self, params: Any) -> None:
@@ -134,19 +144,19 @@ class LongitudinalComfortJerkEstimator:
 
   @property
   def estimate(self) -> float:
-    return float(self.filter.x)
+    gain = self.cmd_act / self.cmd_cmd if self.cmd_cmd > 0.0 else 1.0
+    return min(max(1.0 / gain if gain > 0.0 else MOONPILOT_LONG_JERK_SCALE_MAX, MOONPILOT_LONG_JERK_SCALE_MIN), MOONPILOT_LONG_JERK_SCALE_MAX)
 
   def applied(self) -> float:
     """Return only a trusted tighten-only comfort scale."""
-    if self.status != "estimated":
-      return MOONPILOT_LONG_JERK_SCALE_MAX
-    return min(max(self.estimate, MOONPILOT_LONG_JERK_SCALE_MIN), MOONPILOT_LONG_JERK_SCALE_MAX)
+    return self.estimate if self.status == "estimated" else MOONPILOT_LONG_JERK_SCALE_MAX
 
   def update(self, command: float, actual: float, delay: float, valid: bool) -> None:
     """Pair a delayed command slope with the delivered acceleration slope.
 
-    Invalid stretches clear the history so a driver-controlled or braking event cannot be paired
-    across a disengagement. Only positive command ramps inside the comfort region are eligible.
+    `command` and `actual` are co-timed (the planner's a_target and the aEgo measured the same frame); `delay` is the
+    chain's command-to-response lag. Invalid stretches clear the history so a driver-controlled or braking event cannot
+    be paired across a disengagement. Only positive command ramps inside the comfort region are eligible.
     """
     command = float(command)
     actual = float(actual)
@@ -168,12 +178,11 @@ class LongitudinalComfortJerkEstimator:
 
     span = self.span_frames * self.dt
     command_jerk = (self.commands[end] - self.commands[start]) / span
+    if command_jerk < MOONPILOT_LONG_JERK_EXCITATION:
+      return
     actual_jerk = (self.actuals[-1] - self.actuals[-1 - self.span_frames]) / span
-    if command_jerk < MOONPILOT_LONG_JERK_EXCITATION or actual_jerk < MOONPILOT_LONG_JERK_EXCITATION:
-      return
-    ratio = actual_jerk / command_jerk
-    if not math.isfinite(ratio):
-      return
-    ratio = min(max(ratio, 1.0 / MOONPILOT_LONG_JERK_MAX_RATIO), MOONPILOT_LONG_JERK_MAX_RATIO)
-    self.filter.update(1.0 / ratio)
+    bound = MOONPILOT_LONG_JERK_MAX_RATIO * command_jerk
+    actual_jerk = min(max(actual_jerk, -bound), bound)
+    self.cmd_cmd = self.cmd_cmd * self.decay + command_jerk * command_jerk
+    self.cmd_act = self.cmd_act * self.decay + command_jerk * actual_jerk
     self.samples += 1

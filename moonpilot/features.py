@@ -39,6 +39,13 @@ def _torque_steered(CP) -> str | None:
   return None
 
 
+def _signed_steering_rate(CP) -> str | None:
+  # Hyundai/Kia/Genesis publish the rate as a magnitude (hyundai_can.dbc SAS_Speed, hyundai_canfd.dbc STEERING_RATE, copied
+  # by hyundai/carstate.py), so D would push the same way whichever way the wheel turns. Every other torque-steered
+  # brand's rate is signed (offset, sign bit, or a signed field) or derived from the angle.
+  return "needs a signed steering rate" if CP.brand == "hyundai" else None
+
+
 def _openpilot_longitudinal(CP) -> str | None:
   return None if CP.openpilotLongitudinalControl else "openpilot-longitudinal cars only"
 
@@ -132,6 +139,7 @@ STEER_DAMPING = Feature(
   # moved with the wheel at r = 0.9, 81% of it at 1-2 Hz. At 1.2 Hz these are 21 / 37 / 48 degrees of lead;
   # `python -m moonpilot.lab damping` puts 42 / 83 / 125% of P's 1-2 Hz action into D.
   choices=(("off", 0.0), ("light", 0.05), ("medium", 0.10), ("strong", 0.15)),
+  car=_signed_steering_rate,
 )
 
 STEER_FRICTION_RAMP = Feature(

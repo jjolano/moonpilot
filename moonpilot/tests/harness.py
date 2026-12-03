@@ -161,9 +161,10 @@ def fly(v0, v_set_kph, gap0, v_lead0, a_lead_fn, T, dt=DT_MDL):
     gaps.append(gap)
     v_leads.append(v_lead)
     cmds.append(a_prev)
+    v_prev = v
     v = max(0.0, v + a_prev * dt)
     v_lead_next = max(0.0, v_lead + a_lead * dt)
-    gap = max(0.0, gap + (0.5 * (v_lead + v_lead_next) - v) * dt)
+    gap = max(0.0, gap + (0.5 * (v_lead + v_lead_next) - 0.5 * (v_prev + v)) * dt)
     v_lead = v_lead_next
   return {"v": vs, "vl": v_leads, "gap": gaps, "cmd": cmds, "peak": min(cmds),
           "min_gap": min(gaps), "end_gap": gaps[-1], "contact": min(gaps) < 0.4}

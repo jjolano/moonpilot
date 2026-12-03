@@ -17,6 +17,7 @@ what the fork would have asked for, never how the car would have moved. Dev tool
 """
 import argparse
 import glob
+import hashlib
 import importlib
 import os
 import pkgutil
@@ -75,10 +76,13 @@ def decode_car_params(payload: bytes):
 
 
 def cached(route: str, name: str, version: int, root: str, build) -> dict[str, np.ndarray]:
-  """`build(segment_paths)`'s arrays, cached per route, extract name and version; rebuilt when the segments on disk change."""
+  """`build(segment_paths)`'s arrays, cached per route, root, extract name and version; rebuilt when the segments on disk change."""
   segs = segments(route, root)
   names = [os.path.basename(os.path.dirname(s)) for s in segs]
-  path = os.path.join(DEFAULT_CACHE, f"{route}.{name}.v{version}.npz")
+  # The same route id under another root is another drive; the default root keeps the unsuffixed name, so the existing
+  # extracts stay valid.
+  where = "" if os.path.abspath(root) == os.path.abspath(DEFAULT_ROOT) else "." + hashlib.sha1(os.path.abspath(root).encode()).hexdigest()[:8]
+  path = os.path.join(DEFAULT_CACHE, f"{route}.{name}.v{version}{where}.npz")
   if os.path.exists(path):
     d = dict(np.load(path))
     if d["segments"].tolist() == names:

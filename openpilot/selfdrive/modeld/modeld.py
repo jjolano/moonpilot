@@ -254,6 +254,7 @@ def main(demo=False):
 
   # moonpilot seam, see AGENTS.md: the learned horizon; a missing fork module is an error, not a fallback.
   from moonpilot.latency import MOONPILOT_LAG_MODEL_REFRESH_FRAMES, applied_long_delay
+  from moonpilot.lagd import applied_lat_delay  # moonpilot seam, see AGENTS.md
 
   # a cable is a chestnut on its way, unless a USB host is on it
   CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
@@ -407,7 +408,7 @@ def main(demo=False):
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
-    lat_delay = sm["lateralDelay"].lateralDelay + lat_smooth  # moonpilot seam, see AGENTS.md
+    lat_delay = applied_lat_delay(sm["lateralDelay"].lateralDelay) + lat_smooth  # moonpilot seam, see AGENTS.md
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]

@@ -23,8 +23,9 @@ Three things are this module's own:
   acceleration controller, the car's own longitudinal actuator. `aEgo` is the wheel-speed KF
   (`opendbc/car/interfaces.py`, gains 0.174 / 1.659 at DT_CTRL): 50 % of a step at 0.04 s and 90 % at
   0.08 s, i.e. at or below this ROI's floor, so a measured lag is the chain's and not the filter's to
-  within one frame. The command fed in is the *previous* frame's, the value that has been in effect
-  for a full period.
+  within one frame. The planner feeds the command it has just computed beside the `aEgo` of the same frame (co-timed),
+  so the measured delay is the true command-to-response delay and `action_t = applied_delay + dt` is that delay plus one
+  model period.
 - **The ROI (0.05 … 0.60 s).** `lagd`'s floor is 0.15 s because a steering actuator is slower than
   this; `CP.longitudinalActuatorDelay` is 0.15 s *before* the controller and the car, so the floor
   moves down to one 20 Hz frame. The ceiling mirrors `lagd`'s `MAX_LAG`: past 0.6 s the planner's
@@ -76,7 +77,11 @@ blocks agree. `MoonpilotLongLagBlocks` is that count; a value written before the
 ever written when trusted, so a missing count reads as the needed one. `MoonpilotLongLagHistory` holds
 the completed blocks themselves and is what a boot resumes (`persisted_blocks`, `restore_blocks`):
 `BlockAverage.__init__` would tile the mean into every slot, flattening the history each boot and
-zeroing the spread `MAX_LAG_STD` checks. The value and count stay beside it as `modeld`'s summary.
+zeroing the spread `MAX_LAG_STD` checks. The value and count stay beside it as a summary. Both consumers —
+the planner and `modeld`'s `applied_long_delay` — derive the delay from the validated history, so an interrupted
+write cannot make them disagree; the scalar is only the fallback for a store that never had a history. The history is
+versioned, `{"version": 2, "blocks": [...]}`: version 1 paired the previous frame's command with this frame's `aEgo` and
+so measured one model period less, and a legacy bare list (or the scalar) is migrated by `+DT_MDL` on read.
 
 Two more numbers from the same run, both worth knowing before reading a device result. Where the
 estimator did get to run it reported 0.33 to 0.40 s with NCC 0.965 to 0.986, and an independent high-pass
@@ -125,11 +130,13 @@ from openpilot.selfdrive.locationd.lagd import (
   masked_symmetric_moving_average,
 )
 
+from moonpilot.features import LONGITUDINAL, in_force
 from moonpilot.learned import completed_blocks, restore_blocks
 
 MOONPILOT_LAG_KEY = "MoonpilotLongLag"  # the param the learned value persists in, as FLOAT
 MOONPILOT_LAG_BLOCKS_KEY = "MoonpilotLongLagBlocks"  # its evidence, in blocks, as INT
-MOONPILOT_LAG_HISTORY_KEY = "MoonpilotLongLagHistory"  # the completed blocks themselves, oldest first, as JSON
+MOONPILOT_LAG_HISTORY_KEY = "MoonpilotLongLagHistory"  # the completed blocks, oldest first: {"version": 2, "blocks": [...]}, as JSON
+MOONPILOT_LAG_HISTORY_VERSION = 2  # co-timed pairing; older formats (a bare list, the scalar alone) read one DT_MDL short
 MOONPILOT_LAG_MIN = 0.05  # s; ROI floor, one frame of the 20 Hz command
 MOONPILOT_LAG_MAX = 0.60  # s; ROI ceiling
 MOONPILOT_LAG_MIN_SPEED = 5.0  # m/s; below this the stopping ramp owns the command, not the policy
@@ -172,23 +179,36 @@ def validated_long_delay(blocks: list[float], estimate: float) -> float | None:
   return min(MOONPILOT_LAG_MAX, max(MOONPILOT_LAG_MIN, estimate))
 
 
+def _usable_blocks(blocks: Any, shift: float) -> list[float] | None:
+  """A well-formed block list moved by `shift`, or None."""
+  if isinstance(blocks, list) and 0 < len(blocks) < MOONPILOT_LAG_BLOCK_COUNT and \
+     all(isinstance(b, (int, float)) and not isinstance(b, bool) and math.isfinite(b) and MOONPILOT_LAG_MIN <= b <= MOONPILOT_LAG_MAX for b in blocks):
+    return [min(float(b) + shift, MOONPILOT_LAG_MAX) for b in blocks]
+  return None
+
+
 def persisted_blocks(params: Any) -> list[float]:
-  """The blocks the planner resumes: the persisted history when it is well-formed, else the value and
-  count as written before the history existed, as that many equal blocks — the one boot that reads the
-  old format, since the next persist writes the history."""
+  """The blocks the planner and `modeld` resume: the persisted history when it is well-formed (a version-2 history as it
+  is, a legacy bare list migrated by `+DT_MDL`), else the legacy scalar and count as that many equal blocks, migrated
+  the same way — the formats read before the next persist writes a version-2 history."""
   history = params.get(MOONPILOT_LAG_HISTORY_KEY, return_default=True)
-  if isinstance(history, list) and 0 < len(history) < MOONPILOT_LAG_BLOCK_COUNT and \
-     all(isinstance(b, float) and MOONPILOT_LAG_MIN <= b <= MOONPILOT_LAG_MAX for b in history):
-    return history
+  if isinstance(history, dict):
+    blocks = _usable_blocks(history.get("blocks") if history.get("version") == MOONPILOT_LAG_HISTORY_VERSION else None, 0.0)
+  else:
+    blocks = _usable_blocks(history, DT_MDL)
+  if blocks is not None:
+    return blocks
   seed = persisted_seed(params)
-  return [] if seed is None else [seed[0]] * min(seed[1], MOONPILOT_LAG_BLOCK_COUNT - 1)
+  return [] if seed is None else [min(seed[0] + DT_MDL, MOONPILOT_LAG_MAX)] * min(seed[1], MOONPILOT_LAG_BLOCK_COUNT - 1)
 
 
 def applied_long_delay(CP, params: Any, smoothing: float = 0.0) -> float:
-  """The model ask's horizon: the same validated learned delay the planner projects through, plus smoothing."""
-  seed = persisted_seed(params)
-  delay = None if seed is None else validated_long_delay(persisted_blocks(params), seed[0])
-  return float(CP.longitudinalActuatorDelay if delay is None else max(CP.longitudinalActuatorDelay, delay)) + float(smoothing)
+  """The model ask's horizon: the stock delay with the fork planner off, otherwise the validated learned delay the planner
+  projects through (the persisted history's mean), never below stock, plus smoothing."""
+  stock = float(CP.longitudinalActuatorDelay)
+  blocks = persisted_blocks(params) if in_force(LONGITUDINAL, params, CP) else []
+  delay = validated_long_delay(blocks, float(np.mean(blocks))) if blocks else None
+  return (stock if delay is None else max(stock, delay)) + float(smoothing)
 
 
 class LongLagEstimator:
@@ -211,22 +231,24 @@ class LongLagEstimator:
 
   def persist(self, params: Any) -> None:
     """The estimate, its count and the blocks themselves: a drive that earned one block hands it on, and the blocks are
-    what keep the spread `MAX_LAG_STD` judges rather than one number tiled into every slot."""
+    what keep the spread `MAX_LAG_STD` judges rather than one number tiled into every slot. The history goes first, as
+    it is what both consumers read."""
     if self.valid_blocks <= 0:
       return
+    params.put(MOONPILOT_LAG_HISTORY_KEY, {"version": MOONPILOT_LAG_HISTORY_VERSION, "blocks": [round(block, 4) for block in completed_blocks(self.block_avg)]})
     params.put(MOONPILOT_LAG_KEY, round(self.estimate, 3))
     params.put(MOONPILOT_LAG_BLOCKS_KEY, self.valid_blocks)
-    params.put(MOONPILOT_LAG_HISTORY_KEY, [round(block, 4) for block in completed_blocks(self.block_avg)])
 
   def update(self, cmd: float, a_ego: float, valid: bool) -> None:
     """One frame. `valid` is the caller's judgment that the command is what is moving the car;
     the magnitude, finiteness and recovery gates are this module's."""
     a_ego = float(a_ego)
-    okay = bool(valid) and math.isfinite(a_ego) and abs(a_ego) <= MOONPILOT_LAG_MAX_ABS_AEGO
+    cmd = float(cmd)
+    okay = bool(valid) and math.isfinite(a_ego) and math.isfinite(cmd) and abs(a_ego) <= MOONPILOT_LAG_MAX_ABS_AEGO
     if not okay:
       self.last_invalid_t = self.t
     recovered = self.t - self.last_invalid_t >= MOONPILOT_LAG_RECOVERY_SEC
-    self.points.update(self.t, float(cmd), a_ego, okay and recovered)
+    self.points.update(self.t, cmd, a_ego, okay and recovered)
 
     if self.frame % MOONPILOT_LAG_ESTIMATE_EVERY == 0:
       self._update_estimate()
@@ -241,10 +263,10 @@ class LongLagEstimator:
 
     times, cmd, a_ego, okay = self.points.get()
     is_valid = self.points.num_okay >= int(MOONPILOT_LAG_MIN_OKAY_SEC / self.dt)
-    # Both signals have to move: a correlation of two constants has no peak to find. Not the gate that
-    # ever binds in practice — the corpus sweep in the module docstring has `num_okay` rejecting 98.4 %
-    # of attempts and this one nothing — but it is the cheap guard against a degenerate window.
-    is_valid = is_valid and (cmd.max() - cmd.min() >= MOONPILOT_LAG_RANGE) and (a_ego.max() - a_ego.min() >= MOONPILOT_LAG_RANGE)
+    # Both signals have to move: a correlation of two constants has no peak to find. Measured on the samples the
+    # correlation will use (`okay`, before smoothing): a masked spike is not excitation. Not the gate that ever binds on
+    # the corpus — `num_okay` rejects 98.4 % of attempts and this one nothing — but the guard against a degenerate window.
+    is_valid = is_valid and np.ptp(cmd[okay]) >= MOONPILOT_LAG_RANGE and np.ptp(a_ego[okay]) >= MOONPILOT_LAG_RANGE
     # Only estimate on data newer than the last accepted estimate, so the block average averages
     # estimates of different windows rather than the same one repeatedly.
     if self.last_estimate_t != 0.0 and times[0] <= self.last_estimate_t:

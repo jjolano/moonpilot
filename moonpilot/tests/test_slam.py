@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from openpilot.cereal import messaging
-from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY
+from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY, MIN_STD_SANITY_CHECK
 import openpilot.selfdrive.test.longitudinal_maneuvers.maneuver as maneuver_mod
 from openpilot.selfdrive.test.longitudinal_maneuvers.test_longitudinal import create_maneuvers
 from openpilot.system.manager.process import PythonProcess
@@ -29,7 +29,6 @@ from moonpilot.slam import (
   Node,
   PriorChannel,
   RotatingPoseWindow,
-  device_from_calib,
   ego_speed_correction,
   fill_ego_correction,
   odometry_sample,
@@ -157,13 +156,24 @@ class TestWindow(unittest.TestCase):
       window.push(_node(100.0 + i * DT, 20.0, 20.0))
     self.assertGreaterEqual(window.window[0].mono_time, 100.0 - MOONPILOT_SLAM_WINDOW_S)
 
+  def test_an_identical_ramp_in_both_sources_corrects_nothing(self):
+    """Each node holds the prior read at its own odometry's pose time, so a ramp seen identically by both sources
+    is no disagreement. Pairing node j's prior with node j+1's odometry reads the ramp's own slope as an error."""
+    t0 = time.monotonic()
+    for dropped in (None, 30):
+      with self.subTest(dropped=dropped):
+        nodes = [_node(t0 + i * DT, 10.0 + 3.0 * i * DT, 10.0 + 3.0 * i * DT) for i in range(int(MOONPILOT_SLAM_WINDOW_S * MOONPILOT_SLAM_RATE_HZ))]
+        corr = _window([n for i, n in enumerate(nodes) if i != dropped]).update()
+        self.assertTrue(corr["valid"])
+        self.assertLess(abs(corr["dVel"]), 1e-6)
+
 
 def _with_correction(sm, d_vel=0.0, age=0.0, corr_std=MOONPILOT_SLAM_CORR_STD_MIN, valid=True, alive=True):
-  """The correction a publisher would have left on `sm`, and its validity flags."""
+  """The correction a publisher would have left on `sm`, and its validity flags; `age` is how long ago its window closed."""
   corr = sm["moonpilotState"].egoCorrection
   corr.valid = valid
-  corr.monoTime = int(time.monotonic() * 1e9)
-  corr.age = age
+  corr.monoTime = time.monotonic_ns() - int(age * 1e9)
+  corr.age = max(age, 0.0)
   corr.dVel = d_vel
   corr.corrStd = corr_std
   sm.valid["moonpilotState"] = True
@@ -171,12 +181,16 @@ def _with_correction(sm, d_vel=0.0, age=0.0, corr_std=MOONPILOT_SLAM_CORR_STD_MI
   return sm
 
 
+def _applied(sm, v_ego):
+  return ego_speed_correction(sm, v_ego, time.monotonic_ns())
+
+
 class TestConsumer(unittest.TestCase):
   def test_nothing_published_is_no_correction(self):
     """The baseline: no daemon, no correction, and the planner's inputs are the raw ones."""
-    self.assertEqual(ego_speed_correction(inputs(v_ego=20.0), 20.0), 0.0)
+    self.assertEqual(_applied(inputs(v_ego=20.0), 20.0), 0.0)
     # The maneuver harness hands the planner a plain dict with no moonpilotState at all
-    self.assertEqual(ego_speed_correction({}, 20.0), 0.0)
+    self.assertEqual(_applied({}, 20.0), 0.0)
 
   def test_correction_dict_round_trips_through_capnp(self):
     from openpilot.cereal import messaging
@@ -194,6 +208,7 @@ class TestConsumer(unittest.TestCase):
   def test_a_stale_or_invalid_correction_is_no_correction(self):
     for kwargs in (
       {"age": MOONPILOT_SLAM_MAX_AGE + CAM_ODO_POSE_DELAY + 0.01},
+      {"age": -0.01},  # a window from the future is a clock that does not line up
       {"valid": False},
       {"alive": False},
       {"d_vel": float("nan")},
@@ -201,14 +216,23 @@ class TestConsumer(unittest.TestCase):
     ):
       with self.subTest(**kwargs):
         sm = _with_correction(inputs(v_ego=20.0), **{"d_vel": -0.4, **kwargs})
-        self.assertEqual(ego_speed_correction(sm, 20.0), 0.0)
+        self.assertEqual(_applied(sm, 20.0), 0.0)
     # a non-finite speed to scale against is the same answer
-    self.assertEqual(ego_speed_correction(_with_correction(inputs(v_ego=20.0), d_vel=-0.4), float("nan")), 0.0)
+    self.assertEqual(_applied(_with_correction(inputs(v_ego=20.0), d_vel=-0.4), float("nan")), 0.0)
+
+  def test_a_live_publisher_whose_window_stopped_advancing_is_no_correction(self):
+    """`age` is the publisher's own reading at publish time, so a daemon that is still alive and keeps
+    republishing an old window reports a fresh one; the consumer reads the window's end against its own clock."""
+    sm = _with_correction(inputs(v_ego=20.0), d_vel=-0.4)
+    self.assertLess(_applied(sm, 20.0), 0.0)  # the control: the same message, fresh
+    sm["moonpilotState"].egoCorrection.monoTime = time.monotonic_ns() - int(1e9)
+    self.assertEqual(sm["moonpilotState"].egoCorrection.age, 0.0)
+    self.assertEqual(_applied(sm, 20.0), 0.0)
 
   def test_correction_trust_does_not_amplify_and_falls_with_uncertainty(self):
-    low_uncertainty = ego_speed_correction(
+    low_uncertainty = _applied(
       _with_correction(inputs(v_ego=20.0), d_vel=-0.4, corr_std=MOONPILOT_SLAM_CORR_STD_MIN), 20.0)
-    high_uncertainty = ego_speed_correction(
+    high_uncertainty = _applied(
       _with_correction(inputs(v_ego=20.0), d_vel=-0.4, corr_std=MOONPILOT_SLAM_CORR_STD_MAX), 20.0)
     self.assertLessEqual(abs(low_uncertainty), 0.4)
     self.assertLessEqual(abs(high_uncertainty), abs(low_uncertainty))
@@ -228,11 +252,11 @@ class TestConsumer(unittest.TestCase):
       for d_vel in (0.578, -0.578, MOONPILOT_SLAM_MAX_CORR_VEL):
         with self.subTest(v_ego=v_ego, d_vel=d_vel):
           sm = _with_correction(inputs(v_ego=v_ego), d_vel=d_vel)
-          self.assertLessEqual(abs(ego_speed_correction(sm, v_ego)), MOONPILOT_SLAM_MAX_SCALE_ERR * v_ego + 1e-9)
+          self.assertLessEqual(abs(_applied(sm, v_ego)), MOONPILOT_SLAM_MAX_SCALE_ERR * v_ego + 1e-9)
 
     # and it is inert where the feature earns its keep: a 2.5 % scale error at 20 m/s passes whole
     sm = _with_correction(inputs(v_ego=20.0), d_vel=0.5)
-    self.assertAlmostEqual(ego_speed_correction(sm, 20.0), 0.5 / (1.0 + MOONPILOT_SLAM_CORR_STD_MIN), delta=1e-6)
+    self.assertAlmostEqual(_applied(sm, 20.0), 0.5 / (1.0 + MOONPILOT_SLAM_CORR_STD_MIN), delta=1e-6)
 
 
 def _stop_and_go(planner, correction=None, frames=420):
@@ -395,10 +419,7 @@ class TestPriorChannel(unittest.TestCase):
 
 
 class TestIngest(unittest.TestCase):
-  """The odometry-to-node ingest: calibration-frame translation rotated into the device frame, and
-  the prior read at the pose time. Every other test in this file builds `Node`s directly, so this is
-  the only place the ingest itself is checked.
-  """
+  """The calibrated-frame odometry-to-node ingest and prior read at pose time."""
 
   # The publish time trails the exposure: measured 30.5 ms median (p95 33.5) over 13k corpus frames.
   # The fixture keeps the two apart so a node stamped from the publish time fails instead of passing.
@@ -434,50 +455,24 @@ class TestIngest(unittest.TestCase):
 
   @staticmethod
   def _node(sm, prior):
-    calibration = sm.get("extrinsicsCalibration")
-    rotation = None if calibration is None else device_from_calib(
-      calibration.rpyCalib, sm.valid["extrinsicsCalibration"])
-    sample = odometry_sample(sm["cameraOdometry"], prior, rotation, sm.valid["cameraOdometry"])
+    sample = odometry_sample(sm["cameraOdometry"], prior, valid=sm.valid["cameraOdometry"])
     return None if sample is None else slam_node(sample)
 
-  def test_calibration_rotates_the_translation_and_its_std(self):
-
+  def test_mounting_yaw_does_not_rotate_calibrated_odometry_again(self):
     odometry = messaging.new_message("cameraOdometry")
-    odometry.cameraOdometry.trans = [20.0, 1.0, 2.0]
+    odometry.cameraOdometry.trans = [20.0, 0.0, 0.0]
     odometry.cameraOdometry.transStd = [0.02, 0.04, 0.06]
+    odometry.cameraOdometry.rot = [0.0, 0.0, 0.2]
     car_state = messaging.new_message("carState")
-    car_state.carState.vEgo = 19.5
-    sm = self._Sm(odometry.cameraOdometry, car_state.carState, self._calibration([0.0, 0.1, 0.0]))
-
-    node = self._node(sm, self._prior(v_ego=19.5))
+    car_state.carState.vEgo = 20.0
+    sm = self._Sm(odometry.cameraOdometry, car_state.carState, self._calibration([0.0, 0.0, 0.2]))
+    sample = odometry_sample(sm["cameraOdometry"], self._prior(), valid=True)
+    assert sample is not None
+    node = self._node(sm, self._prior())
     assert node is not None
-    c, s = math.cos(0.1), math.sin(0.1)
-    self.assertAlmostEqual(node.trans_x, c * 20.0 + s * 2.0)
-    self.assertAlmostEqual(node.trans_std_x, math.sqrt((c * 0.02) ** 2 + (s * 0.06) ** 2))
-
-  def test_identity_and_untrusted_calibration_fall_back_to_identity(self):
-
-    odometry = messaging.new_message("cameraOdometry")
-    odometry.cameraOdometry.trans = [20.0, 1.0, 2.0]
-    odometry.cameraOdometry.transStd = [0.02, 0.04, 0.06]
-    car_state = messaging.new_message("carState")
-    car_state.carState.vEgo = 19.5
-    common = (odometry.cameraOdometry, car_state.carState)
-    expected = self._node(self._Sm(*common), self._prior(v_ego=19.5))
-    identity = self._node(self._Sm(*common, self._calibration([0.0, 0.0, 0.0])), self._prior(v_ego=19.5))
-    assert expected is not None and identity is not None
-    self.assertEqual(identity, expected)
-
-    for rpy_calib, calibration_valid in (
-      ([0.0, 0.1, 0.0], False),
-      ([0.0, 0.1], True),
-      ([0.0, 0.6, 0.0], True),
-    ):
-      actual = self._node(
-        self._Sm(*common, self._calibration(rpy_calib), calibration_valid),
-        self._prior(v_ego=19.5),
-      )
-      self.assertEqual(actual, expected)
+    self.assertAlmostEqual(node.trans_x, 20.0)
+    self.assertAlmostEqual(node.trans_std_x, 0.02)
+    self.assertAlmostEqual(sample.rot[2], 0.2)
 
   def test_the_node_is_stamped_from_the_exposure_not_the_publish_time(self):
     """`cameraOdometry` describes the pose CAM_ODO_POSE_DELAY before the frame's end of
@@ -531,6 +526,26 @@ class TestIngest(unittest.TestCase):
     # An odometry the model itself does not trust is not an observation
     self.assertIsNone(node_for(self._prior(), odometry_valid=False))
 
+  def test_a_std_outside_locationds_sanity_bounds_is_not_evidence(self):
+    """A std at or under MIN_STD_SANITY_CHECK is a failed estimate, and a floored one would be the strongest evidence
+    the window has. The upper bound is locationd's too."""
+
+    def node_for(trans_std, rpy_calib=None):
+      odometry = messaging.new_message("cameraOdometry")
+      odometry.cameraOdometry.trans = [20.0, 0.0, 0.0]
+      odometry.cameraOdometry.transStd = trans_std
+      car_state = messaging.new_message("carState")
+      car_state.carState.vEgo = 19.5
+      calibration = None if rpy_calib is None else self._calibration(rpy_calib)
+      return self._node(self._Sm(odometry.cameraOdometry, car_state.carState, calibration), self._prior(v_ego=19.5))
+
+    self.assertIsNotNone(node_for([0.02, 0.02, 0.02]))  # the control
+    for trans_std in ([1e-6, 0.02, 0.02], [MIN_STD_SANITY_CHECK, 0.02, 0.02], [0.02, 0.0, 0.02],
+                      [float("nan"), 0.02, 0.02], [1e5, 1e5, 1e5]):
+      with self.subTest(trans_std=trans_std):
+        self.assertIsNone(node_for(trans_std))
+    self.assertIsNone(node_for([0.02, 1e-6, 0.02], rpy_calib=[0.0, 0.1, 0.0]))
+
 
 class TestWiring(unittest.TestCase):
   def test_one_process_writes_the_service(self):
@@ -569,7 +584,7 @@ class TestWiring(unittest.TestCase):
     dt = 0.05
     yaw_mid = 0.5 * 0.1 * dt
     self.assertAlmostEqual(tracker.x, 19.5 * math.cos(yaw_mid) * dt, delta=1e-6)
-    self.assertAlmostEqual(tracker.yaw, 0.1 * dt, delta=1e-6)
+    self.assertAlmostEqual(tracker.yaw, -0.1 * dt, delta=1e-6)  # +rot z is a right turn; the tracker is CCW
     self.assertAlmostEqual(tracker.mono_time, expected_t + dt, delta=1e-9)
 
 

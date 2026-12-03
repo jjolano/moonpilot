@@ -6,6 +6,7 @@ import numpy as np
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.gm.values import CAR as GM
+from opendbc.car.hyundai.values import CAR as HYUNDAI
 from opendbc.car.lateral import FRICTION_THRESHOLD
 from opendbc.car.structs import car
 from opendbc.car.toyota.values import CAR as TOYOTA
@@ -30,7 +31,7 @@ from moonpilot.latcontrol import (
   friction_compensation,
   moonpilot_latcontrol,
 )
-from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION
+from moonpilot.features import STEER_DAMPING, STEER_FRICTION_RAMP, STEER_HYSTERESIS, STEER_LOW_SPEED_FRICTION, car_reason
 from moonpilot.tests.fakes import params
 
 # A request small enough that the controller runs inside its own limits, so the integrator
@@ -233,6 +234,18 @@ class TestMoonpilotLatControlTorque(unittest.TestCase):
     for on in (False, True):
       with self.subTest(low_speed_friction=on):
         self.assertEqual(build(STEER_LOW_SPEED_FRICTION.key, on).low_speed_friction, on)
+
+  def test_damping_stays_off_where_the_rate_sensor_is_unsigned(self):
+    """Hyundai's steeringRateDeg is a magnitude, so D would push the same way for both wheel directions."""
+    kp = float(np.interp(10.0, MOONPILOT_KP_BP, MOONPILOT_KP_V))
+    for car_name, d_term in ((HYUNDAI.HYUNDAI_SONATA, 0.0), (TOYOTA.TOYOTA_RAV4, kp * STEER_DAMPING.values[3])):
+      with self.subTest(car=car_name):
+        CP = interfaces[car_name].get_non_essential_params(car_name).as_reader()
+        lac = moonpilot_latcontrol(CP, interfaces[car_name](CP), DT_CTRL, params(True, {STEER_DAMPING.key: 3}))
+        assert isinstance(lac, MoonpilotLatControlTorque)
+        lac.pid.update(0.0, error_rate=1.0, speed=10.0)
+        self.assertAlmostEqual(lac.pid.d, d_term, delta=1e-9)
+        self.assertEqual(car_reason(STEER_DAMPING, CP), "needs a signed steering rate" if car_name == HYUNDAI.HYUNDAI_SONATA else None)
 
   def test_friction_compensation_is_quiet_and_bounded(self):
     lac, _, _ = _controller()
