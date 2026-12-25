@@ -102,6 +102,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     startupMaster @64;
     startupCruiseCanceled @105;
     fcw @65;
+    sleepWarning @106;
     steerSaturated @66;
     belowEngageSpeed @67;
     noGps @68;
@@ -119,7 +120,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     resumeBlocked @82;
     carNotReady @103;
     lateralEngageOff @109;  # moonpilot seam, see AGENTS.md: the fork's half-engagement is armed but not steering
-    turnLeft @106;  # moonpilot seam, see AGENTS.md: the fork's low-speed turn-desire banner
+    turnLeft @110;  # moonpilot seam, see AGENTS.md: the fork's low-speed turn-desire banner
     turnRight @107;  # moonpilot seam, see AGENTS.md
     pathOutside @108;  # moonpilot seam, see AGENTS.md: the model path left the free corridor
     steerTimeLimit @83;
@@ -2207,7 +2208,9 @@ struct DriverMonitoringState {
   lockout @0 :Bool;
   lockoutCount @15 :Int8;
   lockoutMinutesRemaining @11 :Int8;
+  lockoutUntilRestart @16 :Bool;
   alert3Count @12 :Int8;
+  sleepAlert1Count @17 :Int8;
   noResponseCount @13 :Int8;
   noResponseForceDecel @14 :Bool;
 
@@ -2246,6 +2249,13 @@ struct DriverMonitoringState {
     pose @5 :Pose;
     wheeltouchFallbackPercent @6 :Int8;
     uncertainOffroadAlertPercent @7 :Int8;
+    alwaysOnSleep @8 :AlwaysOnSleep;
+
+    struct AlwaysOnSleep {
+      warning @0 :Bool;
+      validCount @1 :UInt32;
+      cooldownCount @2 :UInt32;
+    }
 
     struct DistractedTypes {
       pose @0: Bool;

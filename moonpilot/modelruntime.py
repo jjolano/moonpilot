@@ -16,7 +16,7 @@ not certain of, and `None` means "run upstream's model", which is the whole cont
   model that cannot load gives `None`, the process runs the bundled model, and
   `ensure_running` behavior is described in `moonpilot/procs.py`.
 - **The build drives the buffers.** Every queue shape and every packed view is recorded by
-  `moonpilot/modelbuild.py` in `model.pkl`'s metadata and rebuilt here from that record, so the JIT
+  `moonpilot/modelbuild.py` in the artifact's metadata and rebuilt here from that record, so the JIT
   sees the buffers it was compiled against by construction rather than by two files agreeing about
   arithmetic. The one thing this file derives is the NV12 frame copy size, which is a function of
   the camera resolution and nothing else (upstream's `ModelState` does the same).
@@ -25,18 +25,17 @@ not certain of, and `None` means "run upstream's model", which is the whole cont
 """
 
 import os
-import pickle
 import time
-from moonpilot.modelpickle import load_oob
 
 import numpy as np
 from tinygrad.tensor import Tensor
+from tinygrad_repo.examples.openpilot.helpers import load_artifact
 
 from openpilot.cereal import log
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, get_curvature_from_plan, should_stop, smooth_value
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.helpers import MODELS_DIR
+from openpilot.selfdrive.modeld.helpers import load_model
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS, MIN_LAT_CONTROL_SPEED
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser, safe_exp, sigmoid
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
@@ -45,9 +44,6 @@ from moonpilot import modelprotocols, models
 from typing import Any
 
 SEND_RAW_PRED = os.getenv("SEND_RAW_PRED")
-
-# The DM warp is model-independent and uses upstream's fixed `DM_INPUT_SIZE`.
-DM_WARP = "dm_warp_{w}x{h}_tinygrad.pkl"
 
 
 def _active(kind: str, text: str, params: Any) -> None:
@@ -81,10 +77,7 @@ def make_queues(metadata: dict, device: str, frame_copy_size: int):
   """
   input_queues = {}
   for key, shape, dtype in metadata["queue_shapes"]:
-    if dtype == "uint8":
-      input_queues[key] = Tensor(np.zeros(tuple(shape), dtype=np.uint8), device=device).contiguous().realize()
-    else:
-      input_queues[key] = Tensor(np.zeros(tuple(shape), dtype=np.float32), device=device).contiguous().realize()
+    input_queues[key] = Tensor(np.zeros(tuple(shape), dtype=dtype), device=device).realize()
 
   packed_size = int(metadata["packed_npy_size"])
   # The packed buffer is the one thing whose size depends on the camera, so it is not in the record:
@@ -109,8 +102,7 @@ class DriverModel:
   """
 
   def __init__(self, entry: dict, cam_w: int, cam_h: int):
-    with open(os.path.join(entry["build"], "model.pkl"), "rb") as handle:
-      payload = load_oob(handle)
+    payload = load_artifact(os.path.join(entry["build"], models.MODEL_FILE))
 
     self.metadata = payload["metadata"]
     proto = modelprotocols.protocol(str(self.metadata["family"]))
@@ -137,7 +129,7 @@ class DriverModel:
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
     self.frame_copy_size = models.nv12_copy_size(stride, y_height, uv_height)
-    self.run_model = payload["run_model"][(cam_w, cam_h)]
+    self.run_model = payload["run"][f"{cam_w}x{cam_h}"]
     self.input_queues, self.npy, self.frame_views = make_queues(self.metadata, self.model_device, self.frame_copy_size)
     self.parser = Parser()
     self.chestnut = False  # a custom selection never loads as chestnut; modeld gates its big-model path on this
@@ -186,7 +178,7 @@ class DriverModel:
 
 class DriverRuntime:
   """A verified custom driving selection. `modeld` reads the smoothing constants before it loads
-  anything, so they come from the boot entry rather than from the pickle."""
+  anything, so they come from the boot entry rather than from the artifact."""
 
   def __init__(self, entry: dict, record: dict, params: Any):
     self.entry = entry
@@ -257,11 +249,10 @@ class MonitoringModel:
   (plus `output_slices`, which the seam's `slice_outputs` call reads)."""
 
   def __init__(self, entry: dict, cam_w: int, cam_h: int):
-    with open(os.path.join(entry["build"], "model.pkl"), "rb") as handle:
-      payload = pickle.load(handle)
+    payload = load_artifact(os.path.join(entry["build"], models.MODEL_FILE))
 
     metadata = payload["metadata"]
-    self.model_run = payload["model_run"]
+    self.model_run = payload["run"]
     self.input_shapes = metadata["input_shapes"]
     self.output_slices = {name: slice(*bounds) for name, bounds in metadata["slices"].items()}
 
@@ -272,8 +263,8 @@ class MonitoringModel:
     self.frame_buf_params = get_nv12_info(cam_w, cam_h)
     self.tensor_inputs = {key: Tensor(value, device="NPY").realize() for key, value in self.numpy_inputs.items()}
     self._blob_cache: dict[int, Tensor] = {}
-    with open(os.path.join(MODELS_DIR, DM_WARP.format(w=cam_w, h=cam_h)), "rb") as handle:
-      self.image_warp = pickle.load(handle)["run"]
+    # The DM warp is model-independent and uses upstream's fixed `DM_INPUT_SIZE`.
+    self.image_warp = load_model(f"dm_warp_{cam_w}x{cam_h}")["run"]
 
   def run(self, buf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
     self.numpy_inputs["calib"][0, :] = calib

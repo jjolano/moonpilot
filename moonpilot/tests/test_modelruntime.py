@@ -11,14 +11,13 @@ shape: `curvature-100` is a curvature times a hundred, `lateral-accel` is a late
 and applying the wrong one is a wrong steering request, silently. The same numbers through both are
 therefore asserted to *differ* in the way the conventions differ.
 
-The pickle round trip checks the fork's writer against the runtime's reader.
+The artifact round trip checks the fork's compiler output against the runtime's reader.
 """
 
 import os
 import re
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -194,7 +193,7 @@ class TestEntries(TempStoreMixin, unittest.TestCase):
   def test_the_wrong_kind_never_constructs_a_runtime(self):
     # The boot commit already refuses this; the runtime refuses it again because the commit ran in
     # another process, and a driving runtime handed to `dmonitoringmodeld` would load a driving
-    # pickle into the monitoring path.
+    # build into the monitoring path.
     write_build(RECIPE, modelprotocols.SUPERCOMBO.id, action_contract="lateral-accel")
     params = FakeParams()
     self.assertIsNone(self.runtime.runtime_from_entry(modelprotocols.MONITORING, self.entry(), params))
@@ -213,7 +212,7 @@ class TestEntries(TempStoreMixin, unittest.TestCase):
 class TestLoadFailure(TempStoreMixin, unittest.TestCase):
   """The path the boot commit cannot cover: the build is there, it is just not loadable.
 
-  This is the on-device corruption case -- a truncated or overwritten `model.pkl` -- and what has to
+  This is the on-device corruption case -- a truncated or overwritten artifact -- and what has to
   happen is the bundled model, not a crash loop and not a half-loaded one. `create_model` is where
   the two meet: it returns `None` and the reason is left on the Active param for the panel.
   """
@@ -226,8 +225,8 @@ class TestLoadFailure(TempStoreMixin, unittest.TestCase):
     self.params = FakeParams()
     self.build = os.path.join(self.tmp.name, "build")
     os.makedirs(self.build, exist_ok=True)
-    with open(os.path.join(self.build, "model.pkl"), "wb") as handle:
-      handle.write(b"not a pickle at all")
+    with open(os.path.join(self.build, models.MODEL_FILE), "wb") as handle:
+      handle.write(b"not an artifact at all")
     self.entry = {"kind": "custom", "id": RECIPE, "protocol": modelprotocols.SUPERCOMBO.id, "build": self.build,
                   "members": {}, "configuration": {"LAT_SMOOTH_SECONDS": 0.0, "LONG_SMOOTH_SECONDS": 0.3}}
   def test_a_corrupt_build_falls_back_to_the_bundled_model(self):
@@ -301,23 +300,7 @@ class TestMonitoringParse(unittest.TestCase):
 
 
 class TestBuildAgreement(unittest.TestCase):
-  """The fork's pickle writer and runtime reader must agree."""
-
-
-
-  def test_dump_oob_round_trips_through_runtime_codec(self):
-    from moonpilot.modelpickle import dump_oob, load_oob
-
-    payload = {"metadata": {"input_shapes": {"img": [1, 12, 128, 256]}}, "values": np.arange(16, dtype=np.float32).reshape(4, 4)}
-    with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryFile() as handle:
-      dump_oob(payload, handle, scratch)
-      handle.seek(0)
-      loaded = load_oob(handle)
-    self.assertEqual(sorted(loaded), sorted(payload))
-    values = loaded["values"]
-    assert isinstance(values, np.ndarray)
-    self.assertTrue(np.array_equal(values, payload["values"]))
-    self.assertEqual(loaded["metadata"], payload["metadata"])
+  """The compiler's record and the runtime's reader must agree."""
 
   def test_the_queues_are_rebuilt_from_the_record(self):
     # The compiled JIT is called with these buffers: a shape the runtime re-derives differently from
@@ -377,7 +360,7 @@ class TestSplitBuild(TempStoreMixin, unittest.TestCase):
       "vision": {"input_shapes": self.VISION, "slices": {"hidden_state": [0, 4]}},
       "on_policy": {"input_shapes": self.POLICY, "slices": {"plan": [0, 4]}},
     }
-    payload: dict = {"run_model": {}}
+    payload: dict = {"run": {}}
     recorded: dict = {}
     real_compile_jit = modelbuild.compile_jit
 
@@ -422,8 +405,39 @@ class TestSplitBuild(TempStoreMixin, unittest.TestCase):
 
   def test_a_split_compile_reaches_the_jit_run(self):
     payload, recorded = self.compile(real_jit=True)
-    self.assertTrue((8, 8) in payload["run_model"])
+    self.assertEqual(list(payload["run"]), ["8x8"])
     self.assertEqual(recorded["keys"], ["img_q", "big_img_q", "feat_q_0", "desire_q_0", "packed_npy_inputs"])
+
+  def test_the_saved_build_runs_in_the_runtimes_model(self):
+    from types import SimpleNamespace
+
+    from tinygrad.device import Device
+
+    from moonpilot import modelbuild, modelruntime
+
+    payload, recorded = self.compile(real_jit=True)
+    build = os.path.join(self.tmp.name, "build")
+    os.makedirs(build)
+    modelbuild.save_artifact(os.path.join(build, models.MODEL_FILE), **payload, input_devices={"model": Device.DEFAULT})
+    with (
+      mock.patch.object(modelruntime, "get_nv12_info", lambda w, h: (1, 1, 1, 1)),
+      mock.patch.object(models, "nv12_copy_size", lambda *args: self.FRAME_COPY),
+      mock.patch.object(modelruntime, "Parser", lambda: SimpleNamespace(parse_outputs=dict)),
+    ):
+      model = modelruntime.DriverModel({"build": build}, 8, 8)
+    model.prev_desire = np.zeros(2, dtype=np.float32)
+
+    queues, _npy, frame_views = recorded["make_queues"](Device.DEFAULT)
+    rng = np.random.default_rng(0)
+    for _ in range(6):
+      frames = {name: SimpleNamespace(data=rng.integers(0, 256, self.FRAME_COPY, dtype=np.uint8)) for name in ("img", "big_img")}
+      out = model.run(frames, {name: np.eye(3, dtype=np.float32) for name in frames},
+                      {"desire_pulse": np.zeros(2, dtype=np.float32), "traffic_convention": np.zeros(2), "action_t": np.zeros(2)})
+      for name, buf in frames.items():
+        frame_views[name][:] = buf.data
+      vision_out, policy_out = (value.numpy() for value in recorded["jit"].fxn(**{key: queues[key] for key in recorded["keys"]}))
+      np.testing.assert_array_equal(out["hidden_state"], vision_out)
+      np.testing.assert_array_equal(out["plan"], policy_out[:, :4])
 
   def test_the_feature_queue_ends_on_the_newest_feature(self):
     from moonpilot import modelbuild

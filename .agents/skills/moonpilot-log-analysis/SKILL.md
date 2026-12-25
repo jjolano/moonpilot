@@ -114,8 +114,8 @@ report that limit rather than presenting log-only scene assumptions as observed 
 - `moonpilotState` — the fork's own published service, 20Hz, schema in `cereal/custom.capnp`
   (`MoonpilotState`: `leads`, `egoCorrection`). Its field comments carry units and sign
   conventions; AGENTS.md **Features** says what they are for.
-- `pandaStates[].controlsAllowedLateral` (`cereal/log.capnp:573`) and the `lateralEngageOff`
-  onroad event (`log.capnp:120`) — the half-engagement state, AGENTS.md
+- `pandaStates[].controlsAllowedLateral` (`cereal/log.capnp:577`) and the `lateralEngageOff`
+  onroad event (`log.capnp:122`) — the half-engagement state, AGENTS.md
   `moonpilot/docs/engage.md`. The seam table in AGENTS.md maps each field to the file that writes it.
 
 ## Patterns worth keeping

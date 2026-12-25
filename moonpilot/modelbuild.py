@@ -7,12 +7,12 @@ therefore part of the compiler contract.
 
 The supercombo path compiles the selected ONNX as one role. Split protocols run vision once and feed
 its `hidden_state` slice to each policy member; dmonitoring captures one `TinyJit`. Queue shapes,
-packed views and input keys are recorded in `model.pkl` metadata and rebuilt by the runtime.
+packed views and input keys are recorded in `model.safetensors` metadata and rebuilt by the runtime.
 `build.json` is written only after a successful build; `models.build_state` requires both it and
-`model.pkl`. Compiler failures are recorded for the panel.
+`model.safetensors`. Compiler failures are recorded for the panel.
 
 `modelcatalog.verify_onnx` handles downloaded ONNX metadata without executing it; this module only
-loads model pickles produced by the compiler or bytes already checked by the caller.
+loads JIT artifacts produced by the compiler or bytes already checked by the caller.
 """
 
 import argparse
@@ -20,7 +20,6 @@ import math
 import os
 
 import numpy as np
-import pickle
 import platform
 import tempfile
 import time
@@ -31,10 +30,9 @@ from openpilot.common.transformations.model import DM_INPUT_SIZE
 from openpilot.common.version import get_version
 
 from moonpilot import modelprotocols, models
-from moonpilot.modelpickle import dump_oob, load_oob
 
 
-TG_FLAGS_QCOM = "DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1"
+TG_FLAGS_QCOM = "DEV=QCOM:IR3 IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1"
 TG_FLAGS_CPU = "DEV=CPU:LLVM"
 TG_FLAGS_METAL = "DEV=METAL JIT=2"
 
@@ -66,6 +64,7 @@ from tinygrad.device import Device
 from tinygrad.engine.jit import TinyJit
 from tinygrad.helpers import Context
 from tinygrad.tensor import Tensor
+from tinygrad_repo.examples.openpilot.helpers import load_artifact, save_artifact
 
 
 class NV12Frame(NamedTuple):
@@ -297,14 +296,14 @@ def compile_jit(jit, input_keys, make_queues):
 
   print("capture + replay")
   test_val, test_buffers = random_inputs_run(jit, SEED, 3)
-  print(f"pickle round trip ({BENCHMARK_RUNS} run per seed)")
-  with tempfile.TemporaryFile(dir=_scratch_dir()) as f:
-    dump_oob(jit, f, _scratch_dir())
-    f.seek(0)
-    loaded_jit = load_oob(f)
-  random_inputs_run(loaded_jit, SEED, BENCHMARK_RUNS, test_val, test_buffers, expect_match=True)
-  random_inputs_run(loaded_jit, SEED+1, BENCHMARK_RUNS, test_val, test_buffers, expect_match=False)
-  # Keep the original so per-resolution JITs share model weight buffers in the final pickle.
+  print(f"artifact round trip ({BENCHMARK_RUNS} run per seed)")
+  with tempfile.TemporaryDirectory(dir=_scratch_dir()) as scratch:
+    path = os.path.join(scratch, models.MODEL_FILE)
+    save_artifact(path, jit)
+    loaded_jit = load_artifact(path)["run"]
+    random_inputs_run(loaded_jit, SEED, BENCHMARK_RUNS, test_val, test_buffers, expect_match=True)
+    random_inputs_run(loaded_jit, SEED+1, BENCHMARK_RUNS, test_val, test_buffers, expect_match=False)
+  # Keep the original so per-resolution JITs share model weight buffers in the final artifact.
   return jit
 
 
@@ -418,7 +417,7 @@ def _compile_supercombo(proto, members: dict[str, str], interfaces: dict[str, di
     make_queues = partial(make_input_queues, input_shapes, frame_skip, frame_copy_size=frame_copy_size)
     warp = make_warp(nv12, model_w, model_h)
     jit = TinyJit(make_run_model(warp, run_policy, {"input_shapes": input_shapes}, frame_copy_size), prune=True)
-    payload["run_model"][(cam_w, cam_h)] = compile_jit(jit, MODELD_INPUTS, make_queues)
+    payload["run"][f"{cam_w}x{cam_h}"] = compile_jit(jit, MODELD_INPUTS, make_queues)
     if not queues:
       queues = _queue_shapes_for_record(input_shapes, frame_skip)
 
@@ -506,7 +505,7 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
 
   def make_split_run_policy(warp, frame_copy_size):
     """One `run_policy` per camera resolution: the warp and the frame copy size are the resolution's,
-    and the JIT captured against them is what gets pickled for that resolution."""
+    and the JIT captured against them is what gets saved for that resolution."""
 
     def run_policy(img_q, big_img_q, packed_npy_inputs, **queues):
       packed_input = packed_npy_inputs.to(Device.DEFAULT)
@@ -554,7 +553,7 @@ def _compile_split(proto, members: dict[str, str], interfaces: dict[str, dict], 
     run_policy = make_split_run_policy(warp, frame_copy_size)
     make_queues = partial(_make_split_queues, queue_shapes, npy_shapes, packed_npy_size, frame_copy_size)
     jit = TinyJit(run_policy, prune=True)
-    payload["run_model"][(cam_w, cam_h)] = compile_jit(jit, queue_keys + ["packed_npy_inputs"], make_queues)
+    payload["run"][f"{cam_w}x{cam_h}"] = compile_jit(jit, queue_keys + ["packed_npy_inputs"], make_queues)
 
   payload["metadata"] = _family_metadata(proto, interfaces, npy_shapes, packed_npy_size, queue_shapes, queue_keys + ["packed_npy_inputs"])
 
@@ -577,10 +576,10 @@ def _make_split_queues(queue_shapes, npy_shapes, packed_npy_size, frame_copy_siz
 
 
 def _compile_dmonitoring(proto, members: dict[str, str], interfaces: dict[str, dict], payload: dict) -> None:
-  """One JIT over the model, warm, pickled plainly -- the shape `dmonitoringmodeld` loads today.
+  """One JIT over the model, warm.
 
   The warp is not compiled here: it maps the camera's NV12 frame to the model's input size and does
-  not depend on the model, so the runtime puts the bundled `dm_warp_<w>x<h>_tinygrad.pkl` in front of
+  not depend on the model, so the runtime puts the bundled `dm_warp_<w>x<h>` artifact in front of
   this. What is checked here is that the model's `input_img` is the size that warp produces.
   """
   from tinygrad.nn.onnx import OnnxRunner
@@ -604,10 +603,8 @@ def _compile_dmonitoring(proto, members: dict[str, str], interfaces: dict[str, d
   for _ in range(3):
     jit(calib=dummy_calib, input_img=dummy_img).numpy()
 
-  payload["model_run"] = jit
+  payload["run"] = jit
   payload["metadata"] = {"input_shapes": input_shapes, "slices": interfaces[role]["slices"]}
-  payload["input_devices"] = {"model": Device.DEFAULT}
-  payload.pop("run_model", None)
 
 
 def build(
@@ -621,7 +618,7 @@ def build(
 
   Raises on anything that would make a wrong build: a member whose bytes do not declare the
   interface the protocol requires, a family this module does not compile, a DM model the warp cannot
-  feed. The caller (`moonpilot/modelsd.py`) records the failure and leaves `model.pkl` out, so
+  feed. The caller (`moonpilot/modelsd.py`) records the failure and leaves the artifact out, so
   nothing downstream can load a build that did not finish.
   """
   interfaces = {role: _interface(path) for role, path in members.items()}
@@ -641,7 +638,7 @@ def build(
 
   directory = out_dir
   os.makedirs(directory, exist_ok=True)
-  payload: dict[str, Any] = {"metadata": {}, "input_devices": {"model": Device.DEFAULT}, "run_model": {}}
+  payload: dict[str, Any] = {"metadata": {}, "input_devices": {"model": Device.DEFAULT}, "run": {}}
 
   if proto.family == "supercombo":
     _compile_supercombo(proto, members, interfaces, configuration, camera_resolutions, payload)
@@ -652,18 +649,14 @@ def build(
   else:
     raise ValueError(f"no compiler for {proto.family}")
 
-  model_path = os.path.join(directory, "model.pkl")
+  model_path = os.path.join(directory, models.MODEL_FILE)
   # Staged inside the build directory, not in the store's scratch space: `os.replace` is only atomic
   # within a filesystem, and a build directory can be anywhere (the smoke path's /tmp, a store root
-  # that moved). A leftover staging file is not a build -- only `model.pkl` and `build.json` are read.
+  # that moved). A leftover staging file is not a build -- only `MODEL_FILE` and `build.json` are read.
   staging = tempfile.NamedTemporaryFile(dir=directory, prefix=".model-", delete=False)
   staging.close()
   try:
-    with open(staging.name, "wb") as handle:
-      if proto.kind == modelprotocols.DRIVING:
-        dump_oob(payload, handle, _scratch_dir())
-      else:
-        pickle.dump(payload, handle)
+    save_artifact(staging.name, **payload)
     os.replace(staging.name, model_path)
   finally:
     if os.path.exists(staging.name):
@@ -680,7 +673,7 @@ def build(
 def smoke(onnx_path: str, protocol_id: str | None, camera: tuple[int, int], build_dir: str | None) -> int:
   """Build one ONNX, load it back through the runtime and run one frame of zeros.
 
-  The runnable proof that compile -> pickle -> load -> inference works, offline, on the machine this
+  The runnable proof that compile -> save -> load -> inference works, offline, on the machine this
   runs on. `smoke` never touches the store's selection params: it goes straight at the runtime
   classes, so it needs neither a boot snapshot nor a package on disk.
   """
@@ -708,7 +701,7 @@ def smoke(onnx_path: str, protocol_id: str | None, camera: tuple[int, int], buil
   print(f"building {proto.id} into {directory} with {TG_FLAGS}")
   started = time.monotonic()
   build(proto, members, configuration, models.CAMERA_RESOLUTIONS, directory)
-  print(f"built in {time.monotonic() - started:.0f}s, {os.path.getsize(os.path.join(directory, 'model.pkl')) / 1e6:.1f} MB")
+  print(f"built in {time.monotonic() - started:.0f}s, {os.path.getsize(os.path.join(directory, models.MODEL_FILE)) / 1e6:.1f} MB")
   print("record:", models.load_build(os.path.basename(directory)))
 
   entry = {"kind": modelprotocols.CUSTOM, "id": "smoke", "protocol": proto.id, "build": directory, "members": members, "configuration": configuration}

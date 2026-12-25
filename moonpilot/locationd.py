@@ -22,9 +22,10 @@ dropout that outlives `MOONPILOT_LOCATION_RIDE_THROUGH_S` raises exactly as upst
 The window is 0.3 s. The event measured 59 ms, and `deviceMotion` publishes at 20 Hz, so one bad
 sample stays visible to selfdrived for up to 50 ms after it was taken -- 0.3 s is more than five
 times the observed event. Upstream is already tolerant at a coarser scale than this:
-`locationd.INPUT_INVALID_LIMIT` is 2.0 s of bad sensor input ignored before locationd counts it at
-all. A localization loss that is real lasts far longer than 0.3 s, so the gate still closes inside a
-third of a second; the cost is bounded entirely to the transient case this module exists for.
+`locationd.INPUT_INVALID_LIMIT` ignores 0.5 s of bad sensor input, but that filter never covered the
+`sm.all_valid()` half of `inputs_valid`, which is the half that failed here. A localization loss that
+is real lasts far longer than 0.3 s, so the gate still closes inside a third of a second; the cost is
+bounded entirely to the transient case this module exists for.
 """
 
 import time

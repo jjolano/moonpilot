@@ -69,7 +69,7 @@ def write_build(selection: str, protocol: str, *, state: str = "built", error: s
   os.makedirs(os.path.dirname(models.build_model(key)), exist_ok=True)
   if state == "built":
     with open(models.build_model(key), "wb") as handle:
-      handle.write(b"pickle")
+      handle.write(b"artifact")
   record = {"schema": 1, "state": state, "error": error,
             "protocol": record_protocol or protocol, "selection": selection}
   if action_contract is not None:

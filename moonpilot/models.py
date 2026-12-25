@@ -82,6 +82,9 @@ BUILT = "built"
 FAILED = "failed"
 MODEL_STATES = (PACKAGED, BUILT, FAILED)
 
+# The compiled artifact inside a build directory.
+MODEL_FILE = "model.safetensors"
+
 def short(value: str) -> str:
   return value[:12]
 
@@ -118,8 +121,8 @@ def build_key(selection: str, protocol: str, resolutions: tuple[tuple[int, int],
   """The build directory name: one directory per (selection, protocol, resolution set).
 
   A changed member, protocol or resolution set is a *new* directory rather than a stale one that
-  gets loaded by mistake -- the failure this key exists to make impossible, because the model
-  pickle is keyed on nothing else.
+  gets loaded by mistake -- the failure this key exists to make impossible, because the compiled
+  model is keyed on nothing else.
   """
   raw = "|".join([selection, protocol, *(f"{w}x{h}" for w, h in resolutions)])
   return hashlib.sha256(raw.encode()).hexdigest()
@@ -130,7 +133,7 @@ def build_dir(selection: str, protocol: str, resolutions: tuple[tuple[int, int],
 
 
 def build_model(key: str) -> str:
-  return os.path.join(builds_dir(), key, "model.pkl")
+  return os.path.join(builds_dir(), key, MODEL_FILE)
 
 
 def build_record(key: str) -> str:
@@ -177,7 +180,7 @@ def load_build(key: str) -> dict | None:
 
 def build_state(key: str) -> tuple[str, str | None]:
   """`(state, error)` for a build directory: `packaged` when nothing is built, `failed` with the
-  compiler's message, `built` when `model.pkl` and the record are both there."""
+  compiler's message, `built` when the compiled model and the record are both there."""
   record = load_build(key)
   if record is None:
     return PACKAGED, None

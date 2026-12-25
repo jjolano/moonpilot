@@ -26,7 +26,7 @@ New fork behavior: write it under `moonpilot/`, hook it at the seam that already
 | `openpilot/selfdrive/modeld/modeld.py` | `moonpilot_model_runtime()`, and the runtime's model, smoothing constants and action decode; the learned long-lag horizon (`applied_long_delay`, re-read in the loop); the applied lateral delay (`applied_lat_delay`); low-speed turn-desire hook after `DesireHelper.update()` |
 | `openpilot/selfdrive/modeld/dmonitoringmodeld.py` | `moonpilot_dm_runtime()`, and the runtime's model and output parse |
 | `openpilot/cereal/custom.capnp` | `MoonpilotState` (upstream's reserved struct; never change the `@0x…` id) |
-| `openpilot/cereal/log.capnp` | `moonpilotState @107` event field; `PandaState.controlsAllowedLateral @38` and `controlsAllowedLongitudinal @39` — upstream's two slots reserved for forks, the first carrying this fork's lateral grant and the second named for the longitudinal half of the split, which this fork never populates; the fork's own `OnroadEvent.EventName` rows — `turnLeft @106`, `turnRight @107`, `pathOutside @108` and `lateralEngageOff @109`. Upstream claimed @105 for `startupCruiseCanceled`, so only the colliding fork row moved; the next fork event is @110 |
+| `openpilot/cereal/log.capnp` | `moonpilotState @107` event field; `PandaState.controlsAllowedLateral @38` and `controlsAllowedLongitudinal @39` — upstream's two slots reserved for forks, the first carrying this fork's lateral grant and the second named for the longitudinal half of the split, which this fork never populates; the fork's own `OnroadEvent.EventName` rows — `turnRight @107`, `pathOutside @108`, `lateralEngageOff @109` and `turnLeft @110`. Upstream claims the next free id each time it adds an event (@105 `startupCruiseCanceled`, @106 `sleepWarning`), so only the colliding fork row moves; the next fork event is @111|
 | `openpilot/cereal/services.py` | `moonpilotState` service row |
 | `openpilot/common/version.h` | `COMMA_VERSION "<upstream>-moonpilot.<fork revision>"` |
 | `openpilot/selfdrive/controls/plannerd.py` | `moonpilotState` subscription, kept out of `all_checks` (`ignore_alive`/`ignore_valid`) because `moonpilot_state()` gates every read on it and a dead `leadd` would otherwise mark every `longitudinalPlan` and `driverAssistance` invalid — `selfdrived`'s `commIssue` — until a reboot; `moonpilot_longitudinal_planner()` picks the longitudinal planner |
@@ -362,17 +362,17 @@ Push with LFS upload skipped: upstream's `lfs.py` installs the Git filter and pr
 
 Then bump `COMMA_VERSION`'s upstream part to the new upstream version, leaving the `-moonpilot.<n>` suffix alone. See **Versioning** below. The two forked submodules sync on their own schedule — see **Forked opendbc and panda** — and `git submodule update --init --recursive` after a merge is what puts their recorded commits in place. Push each submodule to its `origin` first (they have no LFS, a plain `git push origin master` is fine), then the superproject with the skip above: a pin whose commit is not on the submodule's default branch is a device that cannot check its tree out.
 
-Build before the import smoke: upstream can add params or replace native bindings without a Python merge conflict, and the old binaries then fail imports. `SCALE=1` skips the PC UI's monitor probe, which otherwise creates a window at import and crashes without a display; actual rendering still needs a display.
+Build before the import smoke: upstream can add params or replace native bindings without a Python merge conflict, and the old binaries then fail imports. `SCALE=1` skips the PC UI's monitor probe, which otherwise creates a window at import and crashes without a display. Rendering without a display needs `RAYLIB_BACKEND=headless` as well: with both set, `openpilot/selfdrive/ui/tests/diff/replay.py` (`--big` for tizi) drives each UI tree through its layouts and records a video.
 
 ### Versioning
 
 `COMMA_VERSION` in `openpilot/common/version.h` carries upstream's version and the fork's own, and the two bump separately:
 
-    #define COMMA_VERSION "0.11.2-moonpilot.1"
-    #                          ^        ^        ^
-    #                          |        |        └ fork revision: count up per fork release
-    #                          |        └ fork marker: never dropped
-    #                          └ upstream's version: taken verbatim on merge
+    #define COMMA_VERSION "1.0.1-moonpilot.1"
+    #                        ^       ^      ^
+    #                        |       |      └ fork revision: count up per fork release
+    #                        |       └ fork marker: never dropped
+    #                        └ upstream's version: taken verbatim on merge
 
 - **Merging upstream** moves the upstream part to upstream's new version and leaves the fork revision alone. Upstream's release edits this same line, so the merge conflicts — that conflict is the reminder to do it.
 - **Releasing the fork** bumps only the fork revision (`.2`, `.3`, …). It is a plain counter, not semver: it answers "which fork state is this?" and nothing orders by it — the updater works on git commits, not version strings.

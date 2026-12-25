@@ -15,7 +15,8 @@ Notes on behavior and catalog evidence.
 - **Boot selection is committed once.** `models.commit_boot_selection` is the only gate between a desired
   selection and model processes; see its implementation for the checks and snapshot fields.
 - **A load failure is the bundled model, and it takes the whole runtime with it.** `create_model`
-  returns `None` for a build that will not load — a truncated or overwritten `model.pkl` — and writes
+  returns `None` for a build that will not load — a truncated or overwritten `model.safetensors`, or
+  one an update's tinygrad cannot read — and writes
   the reason to `MoonpilotModelsActive*` for the panel. Both seams then drop the runtime for the rest
   of the process's life, so the model, the smoothing constants and the action decode are all
   upstream's. That last part is the one that bites: the decode is per-selection (a `curvature-100`

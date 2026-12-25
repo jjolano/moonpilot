@@ -12,10 +12,11 @@ Four things about it are not obvious.
 to its idle loop.
 
 **A rebuild is not automatic.** Nothing here watches for a version bump or a tinygrad change: the
-build directory is keyed on (selection, protocol, camera resolutions) only, so a build stays valid
-across a fork update, and the panel's rebuild is an `install` of a model that is already installed.
-The alternative -- a build that invalidates itself -- would recompile on the road, and the compiler
-is not allowed to run onroad (see below).
+build directory is keyed on (selection, protocol, camera resolutions) only, and the panel's rebuild
+is an `install` of a model that is already installed. A build an update cannot load any more -- a
+tinygrad bump that changed the artifact, or the move from `model.pkl` -- runs the bundled model until
+the driver rebuilds it. The alternative -- a build that invalidates itself -- would recompile on the
+road, and the compiler is not allowed to run onroad (see below).
 
 **The compiler runs offroad only, the download does not.** Fetching is what the driver asked for and
 works on any non-`none` network (the status says when the bytes came over cellular); compiling
@@ -323,7 +324,7 @@ class Worker:
   def _failed_build(self, directory: str, error: str) -> None:
     os.makedirs(directory, exist_ok=True)
     try:
-      os.remove(os.path.join(directory, "model.pkl"))
+      os.remove(os.path.join(directory, models.MODEL_FILE))
     except OSError:
       pass
     models.write_failed_build(os.path.basename(directory), error)

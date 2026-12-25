@@ -40,9 +40,9 @@ git -C opendbc_repo push origin master   # fix, then push the superproject
 GIT_LFS_SKIP_PUSH=1 git push origin master  # LFS points at comma's HF, auth-walled; see AGENTS.md
 ```
 
-Submodules have no LFS, so their pushes need no skip. The superproject does: `.lfsconfig` sends
-`pushurl` to `https://huggingface.co/commaai/openpilot-lfs.git/info/lfs`, and `tools/op.sh setup`
-reinstalls the pre-push hook that calls it on every setup — a bare `git push` fails asking for HF
+Submodules have no LFS, so their pushes need no skip. The superproject does: `lfs.py`'s pre-push hook
+uploads to the `commaai/openpilot-lfs` Hugging Face bucket, and `tools/op.sh setup`
+reinstalls that hook on every setup — a bare `git push` fails asking for HF
 credentials that this PC does not have. The fork contributes no LFS objects (new large files arrive
 from upstream merges and already live on that store), so `GIT_LFS_SKIP_PUSH=1` — what upstream's
 release scripts use — is always the right answer, not a workaround.
@@ -117,7 +117,7 @@ would delete `/data/openpilot` scratch you may still want. Three boot-time facts
 
 - `.overlay_init` absent means the launcher skips overlay-update activation
   (`launch_chffrplus.sh:48`), so the updater cannot swap a staged tree over a hand-deployed one.
-- `prebuilt` absent means the launcher runs `build.py` itself (`launch_chffrplus.sh:97`). Let it.
+- `prebuilt` absent means the launcher runs `build.py` itself (`launch_chffrplus.sh:99`). Let it.
   A hand-run `build.py` dies `No module named 'opendbc'` without the package symlinks the launcher
   makes first (`launch_chffrplus.sh:81-85`).
 - If the tree's `launch_env.sh` `AGNOS_VERSION` differs from `/VERSION`, launch runs
