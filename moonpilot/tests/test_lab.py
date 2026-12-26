@@ -69,9 +69,17 @@ class TestLabMetrics(unittest.TestCase):
       self.assertEqual(lab.cached_routes("x", 1), ["000004b8--cb0f76560d", "000004b9--cb0f76560d"])
 
   def test_pull_takes_the_newest_drive_first_and_skips_what_is_not_a_drive(self):
-    listing = "boot\n00000515--c2f1e7ff95--1\n00000515--c2f1e7ff95--0\n00000522--566845ddc1--3\ncrash\n000004b9--cb0f76560d--12\n"
-    self.assertEqual(newest_first(listing, []), ["00000522--566845ddc1", "00000515--c2f1e7ff95", "000004b9--cb0f76560d"])
+    listing = "boot\n00000515--c2f1e7ff95--1\n00000515--c2f1e7ff95--0\n00000522--566845ddc1--0\ncrash\n"
+    self.assertEqual(newest_first(listing, []), ["00000522--566845ddc1", "00000515--c2f1e7ff95"])
     self.assertEqual(newest_first(listing, ["00000515"]), ["00000515--c2f1e7ff95"])
+
+  def test_pull_leaves_a_drive_the_car_has_begun_to_delete_unless_it_is_named(self):
+    """The cleanup takes the oldest segment first, and may keep bookmarked ones, segment 0 included."""
+    for left in ((2, 3), (0, 1, 2, 9)):
+      listing = "00000545--18b6cb3060--0\n" + "".join(f"0000053f--de77ef9be8--{i}\n" for i in left)
+      with self.subTest(left=left):
+        self.assertEqual(newest_first(listing, []), ["00000545--18b6cb3060"])
+        self.assertEqual(newest_first(listing, ["0000053f"]), ["0000053f--de77ef9be8"])
 
   def test_pull_copies_nothing_from_a_moving_car_or_onto_a_full_disk(self):
     ran = []

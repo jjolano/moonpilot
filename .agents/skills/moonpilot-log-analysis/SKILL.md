@@ -31,7 +31,7 @@ device. Read its `README.md`; three things decide whether it answers your questi
 
 From the repository root, `python -m moonpilot.lab pull` copies every drive's logs into `.cache/moonpilot-logs/`
 (gitignored) while the car is parked, newest first and resumable; `--routes 00000515` picks drives, `--watch` waits
-for the car. By hand, for one segment:
+for the car. A drive the car has begun to delete is skipped unless named. By hand, for one segment:
 
 ```bash
 mkdir -p .cache/moonpilot-logs && scp moonpilot:/data/media/0/realdata/000003b8--c071d4392d--0/qlog.zst .cache/moonpilot-logs/

@@ -1,7 +1,8 @@
 """Copy the car's drive logs to this PC before the car's own cleanup deletes them.
 
 The car keeps drives only until space runs low, and its link drops within minutes of parking, so the copy resumes
-where it stopped and takes the newest drive first. Logs only: cameras are 15x the bytes. It runs while the car is
+where it stopped and takes the newest drive first. A drive the car has begun to delete is left to it, unless named: the
+cleanup takes segments oldest first, so such a drive has a gap. Logs only: cameras are 15x the bytes. It runs while the car is
 parked, since a copy during a drive would compete for the CPU and a metered link. Each copied drive's settings are
 cached at once (`drive_config`), so a replay still knows them after its logs are gone from here too.
 """
@@ -14,16 +15,20 @@ import time
 from moonpilot.lab import drive_config
 
 REMOTE = "/data/media/0/realdata"
-SEGMENT = re.compile(r"([0-9a-f]{8}--[0-9a-f]{10})--\d+/?")  # skips the boot and crash logs beside the drives
+SEGMENT = re.compile(r"([0-9a-f]{8}--[0-9a-f]{10})--(\d+)/?")  # skips the boot and crash logs beside the drives
 SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5")
 MIN_FREE = 10e9  # bytes left alone on this disk
 WATCH_S = 60.0
 
 
 def newest_first(listing: str, wanted) -> list[str]:
-  """The routes in a segment listing, newest first; `wanted` keeps the ones starting with any of its names."""
-  routes = {m[1] for line in listing.splitlines() if (m := SEGMENT.fullmatch(line.strip()))}
-  return sorted((r for r in routes if not wanted or r.startswith(tuple(wanted))), reverse=True)
+  """The routes in a segment listing, newest first: the ones starting with any name in `wanted`, or without one every
+  route that still has all its segments."""
+  segments: dict[str, set[int]] = {}
+  for line in listing.splitlines():
+    if m := SEGMENT.fullmatch(line.strip()):
+      segments.setdefault(m[1], set()).add(int(m[2]))
+  return sorted((r for r, s in segments.items() if (r.startswith(tuple(wanted)) if wanted else len(s) == max(s) + 1)), reverse=True)
 
 
 def pull(host: str, root: str, wanted=()) -> str:
@@ -51,7 +56,7 @@ def pull(host: str, root: str, wanted=()) -> str:
       drive_config(route, root)
     except (FileNotFoundError, ValueError) as error:
       print(f"{route}: settings not cached, {error}", flush=True)
-  return f"all {len(routes)} drives on the car are here"
+  return f"all {len(routes)} drives to copy are here"
 
 
 def _run(args):
