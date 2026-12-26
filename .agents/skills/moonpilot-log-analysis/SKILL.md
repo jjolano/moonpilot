@@ -29,7 +29,9 @@ device. Read its `README.md`; three things decide whether it answers your questi
 
 ## Pull a segment
 
-From the repository root, use `.cache/moonpilot-logs/`; `.cache/` is already gitignored.
+From the repository root, `python -m moonpilot.lab pull` copies every drive's logs into `.cache/moonpilot-logs/`
+(gitignored) while the car is parked, newest first and resumable; `--routes 00000515` picks drives, `--watch` waits
+for the car. By hand, for one segment:
 
 ```bash
 mkdir -p .cache/moonpilot-logs && scp moonpilot:/data/media/0/realdata/000003b8--c071d4392d--0/qlog.zst .cache/moonpilot-logs/
@@ -112,7 +114,7 @@ report that limit rather than presenting log-only scene assumptions as observed 
 ## Fork signals
 
 - `moonpilotState` — the fork's own published service, 20Hz, schema in `cereal/custom.capnp`
-  (`MoonpilotState`: `leads`, `egoCorrection`). Its field comments carry units and sign
+  (`MoonpilotState`: `leads`, `egoPose`). Its field comments carry units and sign
   conventions; AGENTS.md **Features** says what they are for.
 - `pandaStates[].controlsAllowedLateral` (`cereal/log.capnp:577`) and the `lateralEngageOff`
   onroad event (`log.capnp:122`) — the half-engagement state, AGENTS.md
@@ -121,7 +123,7 @@ report that limit rather than presenting log-only scene assumptions as observed 
 ## Patterns worth keeping
 
 - **Replay logged messages on their own `logMonoTime`.** Fork code in `moonpilot/` ages its
-  inputs (`slam.py`, `longitudinal.py`, `leadd.py` all read stamps); re-stamping payloads with
+  inputs (`pose.py`, `longitudinal.py`, `leadd.py` all read stamps); re-stamping payloads with
   synthetic evenly-spaced times deletes the staleness, jitter and rejection paths you came for.
 - **Split actuator authority from driver input before aggregating.** For longitudinal work,
   use `carControl.longActive`, not just `enabled`: lateral-only engagement can coexist with

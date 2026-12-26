@@ -29,8 +29,8 @@ For samples moving faster than 3 m/s:
 | `abs(trans_x)` vs `carState.vEgo` | 0.17–0.85 m/s | ±0.35 | **0.99–1.02** |
 | `abs(trans_x)` vs LLK ground speed | 0.26–0.92 m/s | — | same |
 
-This supports the `moonpilot/slam.py` scale/lag correction; it does not establish long-term pose
-accuracy.
+The two agree in scale, not closely enough to correct the wheel speed (`moonpilot/docs/pose.md`), and this does not
+establish long-term pose accuracy.
 
 ## Model geometry
 

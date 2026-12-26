@@ -39,7 +39,7 @@ untracked module is linted by nothing, reaches no device, and its green run prov
 ## Cheap and not
 
 `moonpilot/tests/` is the fork's own suite and the thing to run per edit. `test_longitudinal.py`,
-`test_slam.py`, `test_curve.py` and `test_latency.py` drive upstream's plant and dominate the clock,
+`test_curve.py` and `test_latency.py` drive upstream's plant and dominate the clock,
 so narrow while iterating:
 
 ```bash
@@ -78,10 +78,10 @@ onroad.
 ssh moonpilot 'cd /data/openpilot && PYTHONPATH=/data/openpilot /usr/local/venv/bin/python3 -c "
 import moonpilot.engage, moonpilot.procs, moonpilot.ui.settings, moonpilot.ui.settings_mici
 from openpilot.common.params import Params
-print(Params().get(\"MoonpilotSlam\", return_default=True))
+print(Params().get(\"MoonpilotSqueeze\", return_default=True))
 import openpilot.cereal.messaging as messaging
 sm = messaging.SubMaster([\"moonpilotState\"]); sm.update(500)
-print(sm.alive[\"moonpilotState\"], sm[\"moonpilotState\"].egoCorrection.valid)"'
+print(sm.alive[\"moonpilotState\"], sm[\"moonpilotState\"].egoPose.valid)"'
 ```
 
 ## Native and submodule work

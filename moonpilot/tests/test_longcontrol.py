@@ -12,19 +12,26 @@ import unittest
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR
 from opendbc.car.structs import car
+from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
+
+from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 
 from moonpilot.longcontrol import (
   MOONPILOT_ACCEL_JERK,
   MOONPILOT_CRAWL_RELEASE_MAX_ASK,
   MOONPILOT_CRAWL_RELEASE_SPEED,
+  MOONPILOT_HOLD_EASE_ACCEL,
+  MOONPILOT_HOLD_EASE_ASK,
   MOONPILOT_MIN_ROLLING_STOP_DECEL,
   MOONPILOT_STANDSTILL_SPEED,
   MoonpilotLongControl,
+  moonpilot_hold_cue,
   moonpilot_longcontrol,
 )
 from moonpilot.longitudinal import moonpilot_longitudinal_planner
 from moonpilot.tests.fakes import params
+from moonpilot.tests.harness import inputs
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
@@ -286,6 +293,64 @@ class TestCrawlRelease(unittest.TestCase):
         self.assertAlmostEqual(_step(controller, CS, -0.16, frames=100), expected, places=9)
 
 
+class TestHoldEase(unittest.TestCase):
+  """`MoonpilotHoldEase`: the stationary hold eases on the model's cue, never releases, and never survives a slip."""
+
+  HELD = {"v_ego": 0.0, "standstill": True}
+
+  def _held(self, ease=True, cue=True):
+    """A controller settled on the full hold, then given 0.5 s of the cue."""
+    CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+    controller = MoonpilotLongControl(CP, hold_ease=ease)
+    self.assertAlmostEqual(_step(controller, _state(**self.HELD), -0.1, should_stop=True, frames=300), CP.stopAccel, delta=1e-6)
+    controller.go_cue = cue
+    return controller, CP, _step(controller, _state(**self.HELD), -0.1, should_stop=True, frames=50)
+
+  def test_the_cue_eases_the_hold_and_it_still_brakes(self):
+    self.assertAlmostEqual(self._held()[2], MOONPILOT_HOLD_EASE_ACCEL, delta=1e-6)
+
+  def test_without_the_toggle_or_the_cue_the_hold_stays_full(self):
+    for ease, cue in ((False, True), (True, False)):
+      with self.subTest(ease=ease, cue=cue):
+        _, CP, output = self._held(ease, cue)
+        self.assertAlmostEqual(output, CP.stopAccel, delta=1e-6)
+
+  def test_a_withdrawn_cue_brings_the_full_hold_back(self):
+    controller, CP, _ = self._held()
+    controller.go_cue = False
+    self.assertAlmostEqual(_step(controller, _state(**self.HELD), -0.1, should_stop=True, frames=300), CP.stopAccel, delta=1e-6)
+
+  def test_a_wheel_that_turns_brings_the_full_hold_back_at_once_and_for_the_rest_of_the_stop(self):
+    controller, CP, eased = self._held()
+    rolling = _state(v_ego=0.05)
+    self.assertAlmostEqual(_step(controller, rolling, -0.1, should_stop=True), eased - MOONPILOT_ACCEL_JERK * DT_CTRL, delta=1e-6)
+    self.assertAlmostEqual(_step(controller, rolling, -0.1, should_stop=True, frames=50), CP.stopAccel, delta=1e-6)
+    # stopped again with the cue still up: this stop does not ease twice
+    self.assertAlmostEqual(_step(controller, _state(**self.HELD), -0.1, should_stop=True, frames=100), CP.stopAccel, delta=1e-6)
+    # the next one does
+    _step(controller, _state(v_ego=1.0), 0.5, frames=20)
+    self.assertAlmostEqual(_step(controller, _state(**self.HELD), -0.1, should_stop=True, frames=300), MOONPILOT_HOLD_EASE_ACCEL, delta=1e-6)
+
+  def test_a_car_that_never_eased_keeps_the_ordinary_rolling_stop(self):
+    controller, _, _ = self._held(cue=False)
+    self.assertAlmostEqual(_step(controller, _state(v_ego=0.28), 0.0, should_stop=True, frames=300), -MOONPILOT_MIN_ROLLING_STOP_DECEL, delta=1e-6)
+
+  def test_the_cue_needs_a_lead_and_the_models_own_ask(self):
+    controller = MoonpilotLongControl(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC), hold_ease=True)
+    for has_lead, ask, cue in ((True, MOONPILOT_HOLD_EASE_ASK + 0.01, True), (True, 0.0, False), (False, 1.0, False), (True, float("nan"), False)):
+      with self.subTest(has_lead=has_lead, ask=ask):
+        sm = inputs(v_ego=0.0, model_accel=ask)
+        sm["longitudinalPlan"] = log.LongitudinalPlan.new_message(hasLead=has_lead)
+        moonpilot_hold_cue(controller, sm)
+        self.assertEqual(controller.go_cue, cue)
+
+  def test_the_seam_leaves_upstreams_controller_alone(self):
+    upstream = LongControl(CarInterface.get_non_essential_params(CAR.HONDA_CIVIC))
+    before = dict(vars(upstream))
+    moonpilot_hold_cue(upstream, {})
+    self.assertEqual(vars(upstream), before)
+
+
 class TestLongControlSeam(unittest.TestCase):
   def test_factory_returns_the_fork_controller_only_when_wanted(self):
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
@@ -302,12 +367,14 @@ class TestLongControlSeam(unittest.TestCase):
     CP.openpilotLongitudinalControl = False
     self.assertIsNone(moonpilot_longitudinal_planner(CP, params(on=True)))
 
-  def test_the_crawl_release_is_read_from_its_toggle_at_construction(self):
+  def test_the_stop_toggles_are_read_at_construction(self):
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
-    for on in (False, True):
-      controller = moonpilot_longcontrol(CP, params(on=True, overrides={"MoonpilotCrawlRelease": on}))
-      assert controller is not None
-      self.assertIs(controller.crawl_release, on)
+    for key, field in (("MoonpilotCrawlRelease", "crawl_release"), ("MoonpilotHoldEase", "hold_ease")):
+      for on in (False, True):
+        with self.subTest(key=key, on=on):
+          controller = moonpilot_longcontrol(CP, params(on=True, overrides={key: on}))
+          assert controller is not None
+          self.assertIs(getattr(controller, field), on)
 
 
 if __name__ == "__main__":

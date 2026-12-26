@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from moonpilot.lab.slam import _nearest
+from moonpilot.lab.pose import _nearest
 
 
 class TestNearestLoggedSample(unittest.TestCase):

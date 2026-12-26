@@ -1024,17 +1024,17 @@ def _approach_onsets(args):
                   runs_e, e["t"], e["v_ego"], e["d_rel"], closing_e, rows_e)
 
 
-def _plant_inputs(v, a, gap, v_lead, a_lead, v_cruise):
-  """Upstream's maneuver plant's messages (`plant.py` step): radar lead in path, a model that does not see the lead."""
+def _plant_inputs(v, a, track, v_cruise):
+  """Upstream's maneuver messages (`maneuver.py`): radard's own lead in path, and a model that expects the accel radard reads
+  to hold — upstream's own flights hand the model the lead's future."""
   from openpilot.cereal import log
   from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
-  from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
   from openpilot.selfdrive.modeld.constants import ModelConstants
   radar, control, ss, cs, model = (messaging.new_message(s) for s in ("radarState", "controlsState", "selfdriveState", "carState", "modelV2"))
-  lead = log.RadarState.LeadData.new_message(dRel=float(gap), vRel=float(v_lead - v), vLead=float(v_lead), vLeadK=float(v_lead), aLeadK=float(a_lead),
-                                             aLeadTau=float(_LEAD_ACCEL_TAU), present=True, modelProb=1.0, radar=True)
-  radar.radarState.leadOne = radar.radarState.leadTwo = lead
-  model.modelV2.position = log.XYZTData.new_message(x=[float(x) for x in (v + 0.5) * np.array(ModelConstants.T_IDXS)])
+  radar.radarState.leadOne = radar.radarState.leadTwo = log.RadarState.LeadData.new_message(**track.get_RadarState(1.0))
+  model.modelV2.position = log.XYZTData.new_message(x=[float(x) for x in (v + 0.5) * np.array(ModelConstants.T_IDXS)], t=ModelConstants.T_IDXS)
+  for model_lead in model.modelV2.init("leadsV3", len(ModelConstants.LEAD_T_OFFSETS)):
+    model_lead.prob, model_lead.a = 1.0, [track.aLeadK] * len(ModelConstants.LEAD_T_IDXS)
   model.modelV2.action.desiredAcceleration = float(a + 0.5)
   model.modelV2.velocity = log.XYZTData.new_message(x=[float(v)] + [float(v + 0.5)] * (len(ModelConstants.T_IDXS) - 1))
   model.modelV2.acceleration = log.XYZTData.new_message(x=[0.0] * len(ModelConstants.T_IDXS))
@@ -1042,12 +1042,13 @@ def _plant_inputs(v, a, gap, v_lead, a_lead, v_cruise):
   ss.selfdriveState.personality = log.LongitudinalPersonality.standard
   cs.carState.vEgo, cs.carState.aEgo, cs.carState.vCruise = float(v), float(a), float(v_cruise * CV.MS_TO_KPH)
   return {"radarState": radar.radarState, "carState": cs.carState, "controlsState": control.controlsState,
-          "selfdriveState": ss.selfdriveState, "modelV2": model.modelV2}
+          "selfdriveState": ss.selfdriveState, "modelV2": model.modelV2, "vehicleParameters": log.VehicleParameters()}
 
 
 def _hard_brake_run(kind, v0, a_brake, lag, onset=5.0, T=30.0, gain=None):
   """A 1.45 s follow at v0 whose lead brakes to rest at `onset`: (min gap, peak, s to an ask <= -3.0, s to FCW)."""
   from openpilot.selfdrive.controls.lib.longitudinal_planner import ACCEL_MIN, LongitudinalPlanner
+  from openpilot.selfdrive.controls.radard import KalmanParams, Track
   from opendbc.car.toyota.interface import CarInterface
   from opendbc.car.toyota.values import CAR
   if kind == "upstream":
@@ -1062,16 +1063,17 @@ def _hard_brake_run(kind, v0, a_brake, lag, onset=5.0, T=30.0, gain=None):
     planner = plant_planner(params=planner.params)(planner.CP)
     update = planner.update
   plant = _LaggedPlant(gain=gain) if lag else None
-  v, v_lead, gap, a, v_prev = v0, v0, 1.45 * v0, 0.0, v0
+  v, v_lead, gap, a = v0, v0, 1.45 * v0, 0.0
+  track = Track(0, v0, KalmanParams(DT_MDL))  # the lead's accel lags on the car, so it does here
   gaps, cmds, fcw = [], [], []
   for i in range(round(T / DT_MDL)):
     t = i * DT_MDL
     if planner is None or update is None:
       cmd, warned = (ACCEL_MIN if t >= onset else 0.0), False
     else:
-      update(_plant_inputs(v, a, gap, v_lead, (v_lead - v_prev) / DT_MDL, v0 + 1.0))
+      track.update(gap, 0.0, v_lead - v, v_lead)
+      update(_plant_inputs(v, a, track, v0 + 1.0))
       cmd, warned = float(planner.output_a_target), bool(planner.fcw)
-    v_prev = v_lead
     cmds.append(cmd)
     fcw.append(warned)
     a = plant.step(cmd, v) if plant else cmd

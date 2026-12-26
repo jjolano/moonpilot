@@ -11,7 +11,7 @@ from openpilot.tools.lib.logreader import LogReader
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from moonpilot.lead import LeadAccelEstimator
-from moonpilot.lab import DEFAULT_ROOT, burst_starts, cached, manual_authority, moving_mean, route_moving_mean, runs
+from moonpilot.lab import DEFAULT_ROOT, burst_starts, cached, cached_routes, manual_authority, moving_mean, route_moving_mean, runs
 from moonpilot.lab.routes import add_calibration_arg
 
 VERSION = 4
@@ -153,7 +153,10 @@ def _route_job(job):
 
 
 def _routes(root):
-  return sorted({os.path.basename(os.path.dirname(p)).rsplit("--", 1)[0] for p in glob.glob(os.path.join(root, "*--*", "rlog.zst"))})
+  """Every drive with rlogs, and every one that has lost them but kept its driver extract."""
+  logged = {os.path.basename(os.path.dirname(p)).rsplit("--", 1)[0] for p in glob.glob(os.path.join(root, "*--*", "rlog.zst"))}
+  short = {r.split("--", 1)[0] for r in logged}
+  return sorted(logged | {r for r in cached_routes("driver", VERSION, root) if r.split("--", 1)[0] not in short})
 
 
 def _rank(x):

@@ -3,9 +3,10 @@
 The replay numbers in moonpilot/docs and AGENTS.md come from runs like these. Each submodule here owns one
 subsystem's extraction, replay and metrics and registers its subcommands; `python -m moonpilot.lab -h` lists them.
 
-Inputs are rlogs under --root, one `<route>--<seg>/rlog.zst` per segment, pulled the way the log-analysis skill
-does. Extracts in .cache/moonpilot-extract are a derived cache holding only what a replay reads: keep the rlogs,
-they are what a new question re-extracts from.
+Inputs are rlogs under --root, one `<route>--<seg>/rlog.zst` per segment; `python -m moonpilot.lab pull` copies them off
+the car. Extracts in .cache/moonpilot-extract are a derived cache holding only what a replay reads. Once a drive's rlogs
+are gone its extracts still replay, but nothing new can be extracted from it: keep the rlogs for any drive a new question
+may need.
 
 Every replay runs the code as it is now. A replay that has a logged counterpart first runs the drive's own
 configuration — the `Moonpilot*` params and commit its initData recorded — and prints the replay-vs-logged error
@@ -22,6 +23,7 @@ import importlib
 import os
 import pkgutil
 import subprocess
+import sys
 from functools import cache
 
 import numpy as np
@@ -30,10 +32,12 @@ from opendbc.car.structs import car
 from openpilot.cereal import messaging
 from openpilot.common.realtime import DT_CTRL, DT_MDL
 from openpilot.tools.lib.logreader import LogReader
+from moonpilot.lab.routes import CALIBRATION_ROUTE
 from moonpilot.lab.routes import DEFAULT_ROOT as DEFAULT_ROOT
 from moonpilot.lab.routes import expand as expand
 
 DEFAULT_CACHE = ".cache/moonpilot-extract"
+CONFIG_VERSION = 1
 BURST_RISE, BURST_END, BURST_T = 0.4, 0.3, 1.0
 
 
@@ -53,11 +57,11 @@ def manual_authority(long_active, cruise_enabled, drive_gear):
   return np.logical_not(long_active) & np.logical_not(cruise_enabled) & drive_gear
 
 
-def segments(route: str, root: str = DEFAULT_ROOT) -> list[str]:
+def segments(route: str, root: str = DEFAULT_ROOT, log: str = "rlog.zst") -> list[str]:
   """The route's rlogs in segment order."""
-  paths = glob.glob(os.path.join(root, f"{route}--*", "rlog.zst"))
+  paths = glob.glob(os.path.join(root, f"{route}--*", log))
   if not paths:
-    raise FileNotFoundError(f"no {route}--*/rlog.zst under {root}")
+    raise FileNotFoundError(f"no {route}--*/{log} under {root}")
   return sorted(paths, key=lambda p: int(os.path.basename(os.path.dirname(p)).rsplit("--", 1)[1]))
 
 
@@ -75,14 +79,46 @@ def decode_car_params(payload: bytes):
   return migrated.carParams
 
 
-def cached(route: str, name: str, version: int, root: str, build) -> dict[str, np.ndarray]:
-  """`build(segment_paths)`'s arrays, cached per route, root, extract name and version; rebuilt when the segments on disk change."""
-  segs = segments(route, root)
-  names = [os.path.basename(os.path.dirname(s)) for s in segs]
+def _extract_path(route: str, name: str, version: int, root: str) -> str:
   # The same route id under another root is another drive; the default root keeps the unsuffixed name, so the existing
   # extracts stay valid.
   where = "" if os.path.abspath(root) == os.path.abspath(DEFAULT_ROOT) else "." + hashlib.sha1(os.path.abspath(root).encode()).hexdigest()[:8]
-  path = os.path.join(DEFAULT_CACHE, f"{route}.{name}.v{version}{where}.npz")
+  return os.path.join(DEFAULT_CACHE, f"{route}.{name}.v{version}{where}.npz")
+
+
+def _extract_route(path: str) -> str:
+  return os.path.basename(path).split(".", 1)[0]
+
+
+def cached_routes(name: str, version: int, root: str = DEFAULT_ROOT) -> list[str]:
+  """The drives with a `name` extract on disk, by full name where a drive has one under both its short and full name."""
+  names = {_extract_route(path) for path in glob.glob(_extract_path("*", name, version, root))}
+  return sorted(n for n in names if not any(other.startswith(f"{n}--") for other in names))
+
+
+def _orphaned(route: str, name: str, version: int, root: str) -> dict[str, np.ndarray] | None:
+  """The fullest extract left of a drive whose logs are gone, whichever of the short and full names it was cached under."""
+  paths = glob.glob(_extract_path(f"{route.split('--', 1)[0]}*", name, version, root))
+  paths = [p for p in paths if route.startswith(_extract_route(p)) or _extract_route(p).startswith(route)]
+  if not paths:
+    return None
+  d = dict(np.load(max(paths, key=os.path.getsize)))
+  print(f"{route}: its logs are gone, using the {name} extract of {len(d['segments'])} segments", file=sys.stderr)
+  return d
+
+
+def cached(route: str, name: str, version: int, root: str, build, logs=None) -> dict[str, np.ndarray]:
+  """`build(segment_paths)`'s arrays, cached per route, root, extract name and version; rebuilt when the segments on disk
+  change, and read back as they were once none are left. `logs` finds the segments, the rlogs unless given."""
+  try:
+    segs = (logs or segments)(route, root)
+  except FileNotFoundError:
+    d = _orphaned(route, name, version, root)
+    if d is None:
+      raise
+    return d
+  names = [os.path.basename(os.path.dirname(s)) for s in segs]
+  path = _extract_path(route, name, version, root)
   if os.path.exists(path):
     d = dict(np.load(path))
     if d["segments"].tolist() == names:
@@ -96,14 +132,28 @@ def cached(route: str, name: str, version: int, root: str, build) -> dict[str, n
   return d
 
 
-@cache
-def drive_config(route: str, root: str = DEFAULT_ROOT) -> tuple[str, dict[str, str]]:
-  """(git commit, Moonpilot* params) as the drive's initData recorded them."""
-  for m in LogReader(segments(route, root)[0]):
+def _config_build(segs: list[str]) -> dict[str, np.ndarray]:
+  for m in LogReader(segs[0]):
     if m.which() == "initData":
       params = {e.key: e.value.decode(errors="replace") for e in m.initData.params.entries if e.key.startswith("Moonpilot")}
-      return m.initData.gitCommit, params
-  raise ValueError(f"{route}: no initData")
+      return {"commit": np.array(m.initData.gitCommit), "keys": np.array(list(params)), "values": np.array(list(params.values()))}
+  raise ValueError(f"{segs[0]}: no initData")
+
+
+@cache
+def drive_config(route: str, root: str = DEFAULT_ROOT) -> tuple[str, dict[str, str]]:
+  """(git commit, Moonpilot* params) as the drive's initData recorded them, from its rlogs or qlogs.
+
+  A drive whose logs went before its settings were cached replays under CALIBRATION_ROUTE's, said out loud: the
+  replay-vs-logged error printed beside every metric is what shows whether that stand-in fits."""
+  try:
+    d = cached(route, "config", CONFIG_VERSION, root, _config_build, logs=lambda route, root: segments(route, root, "?log.zst"))
+  except FileNotFoundError:
+    if route == CALIBRATION_ROUTE or os.path.abspath(root) != os.path.abspath(DEFAULT_ROOT):
+      raise
+    print(f"{route}: its settings are gone with its logs, replaying under {CALIBRATION_ROUTE}'s settings and commit", file=sys.stderr)
+    return drive_config(CALIBRATION_ROUTE, root)
+  return str(d["commit"]), dict(zip(d["keys"].tolist(), d["values"].tolist(), strict=True))
 
 
 def param_index(params: dict[str, str], key: str) -> int:

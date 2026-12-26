@@ -1,42 +1,34 @@
 #!/usr/bin/env python3
-"""Publish moonpilotState: lead trajectories, the ego-motion correction, and the ego pose.
-
-One publisher owns the service. The loop publishes leads, ego correction, and pose; failures in the
-window update are isolated from the other fields.
-"""
+"""Publish moonpilotState: lead trajectories and the ego pose. One publisher owns the service."""
 
 import time
 
 from openpilot.cereal import messaging
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
+from openpilot.common.realtime import config_realtime_process
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.common.swaglog import cloudlog
 
-from moonpilot import features
 from moonpilot.lead import LeadSlot
-from moonpilot.pose import PoseTracker, fill_ego_pose, push_odometry_sample
-from moonpilot.slam import PriorChannel, RotatingPoseWindow, fill_ego_correction, invalid, odometry_sample, slam_node
+from moonpilot.pose import PoseTracker, PriorChannel, fill_ego_pose, odometry_sample, push_odometry_sample
 RADAR_LEAD_SLOT_COUNT = len(ModelConstants.LEAD_T_OFFSETS) - 1
 
 
-
-
-
 def main() -> None:
-  params = Params()
-  gps_service = get_gps_location_service(params)
+  # The small cores at the estimators' priority, like lagd. Unpinned, the scheduler can place it on a big core beside
+  # the control and model processes: it does not count their realtime load, so those cores look idle to it.
+  config_realtime_process([0, 1, 2, 3], 5)
+
+  gps_service = get_gps_location_service(Params())
   sm = messaging.SubMaster(
     ['modelV2', 'radarState', 'carState', 'cameraOdometry', gps_service],
     poll='modelV2',
   )
   pm = messaging.PubMaster(['moonpilotState'])
-  window = RotatingPoseWindow()
   # The wheel-speed prior, fed with its own message times and read at the odometry's pose time.
   prior = PriorChannel()
   pose = PoseTracker()
   lead_slots = tuple(LeadSlot(i) for i in range(len(ModelConstants.LEAD_T_OFFSETS)))
-
 
   while True:
     sm.update()
@@ -51,7 +43,6 @@ def main() -> None:
         float(g.latitude), float(g.longitude), horizontal_accuracy=float(g.horizontalAccuracy),
         has_fix=bool(g.hasFix), bearing_deg=float(g.bearingDeg), speed=float(g.speed),
       )
-    sample = None
     if sm.updated['cameraOdometry']:
       sample = odometry_sample(sm['cameraOdometry'], prior, valid=sm.valid['cameraOdometry'])
       if sample is not None:
@@ -59,24 +50,6 @@ def main() -> None:
 
     if not sm.updated['modelV2']:
       continue
-
-    # The window is fed whether or not the correction is wanted, so toggling it on is immediate
-    # rather than waiting five seconds for a window to fill. `enabled`, not the raw param: a feature
-    # whose dependencies are missing is off, and this is where that has to be asked.
-    if sample is not None:
-      node = slam_node(sample)
-      if node is not None:
-        window.push(node)
-
-    slam_on = features.enabled(features.SLAM, params)
-    corr = invalid()
-    if slam_on:
-      try:
-        corr = window.update()
-      except Exception:
-        # Per-frame, so one bad frame costs one correction. A dead daemon is gone until the next
-        # boot (the manager does not restart a process that exited), which is strictly worse.
-        cloudlog.exception("moonpilot leadd: the ego-motion window update failed")
 
     model = sm['modelV2']
     radar = sm['radarState'] if sm.valid['radarState'] else None
@@ -95,11 +68,7 @@ def main() -> None:
       for field, value in lead_slots[i].normalize(model_lead, fused_lead, ego_path_x, ego_path_y).items():
         setattr(slot, field, value)
 
-    fill_ego_correction(msg, corr)
-    # Same toggle as the correction: one SLAM row, both observation fields. Off leaves egoPose at
-    # its default (valid false), which is the pass-through case.
-    if slam_on:
-      fill_ego_pose(msg, pose, time.monotonic())
+    fill_ego_pose(msg, pose, time.monotonic())
     pm.send('moonpilotState', msg)
 
 

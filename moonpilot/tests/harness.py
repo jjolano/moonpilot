@@ -8,7 +8,6 @@ It sits under `tests/` rather than in the lab package because the suite is the l
 pull the whole lab (log reader, route tables, every submodule) into every test import.
 """
 
-from time import monotonic
 import numpy as np
 from openpilot.cereal import custom, log, messaging
 from opendbc.car.structs import car as car_struct
@@ -19,7 +18,6 @@ from opendbc.car.toyota.values import ToyotaFlags
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from moonpilot.longitudinal import MoonpilotLongitudinalPlanner
-from moonpilot.slam import MOONPILOT_SLAM_CORR_STD_MIN
 
 from moonpilot.tests.fakes import params as fake_params
 
@@ -65,21 +63,14 @@ def lead(d_rel, v_lead, a_lead=0.0, a_lead_tau=1.5, model_prob=1.0, present=True
 
 
 class SubMaster(dict):
-  def __init__(self, data, moonpilot_leads=None, radar_age_s=0.0, recv_age_s=0.0, ego_correction=None):
+  def __init__(self, data, moonpilot_leads=None, radar_age_s=0.0, recv_age_s=0.0):
     super().__init__(data)
     moonpilot = custom.MoonpilotState.new_message()
     if moonpilot_leads is not None:
       moonpilot.leads = moonpilot_leads
-    if ego_correction is not None:
-      correction = moonpilot.egoCorrection
-      correction.valid = True
-      correction.monoTime = int(monotonic() * 1e9)
-      correction.age = 0.0
-      correction.corrStd = MOONPILOT_SLAM_CORR_STD_MIN
-      correction.dVel = ego_correction
     self["moonpilotState"] = moonpilot
-    self.valid = {"moonpilotState": moonpilot_leads is not None or ego_correction is not None}
-    self.alive = {"moonpilotState": moonpilot_leads is not None or ego_correction is not None}
+    self.valid = {"moonpilotState": moonpilot_leads is not None}
+    self.alive = {"moonpilotState": moonpilot_leads is not None}
     self.recv_time = {"modelV2": 1.0 + recv_age_s}
     # The planner ages a radar lead by the gap between the model and radar stamps, so the freshness of both inputs has
     # to be in here: equal stamps mean a fresh lead, and `radar_age_s` moves the radar one back.
@@ -187,11 +178,9 @@ def plant_sm(sm):
 
 
 def plant_planner(**kwargs):
-  ego_correction = kwargs.pop("ego_correction", None)
-
   class PlantPlanner(MoonpilotLongitudinalPlanner):
     def update(self, sm):
-      super().update(SubMaster(plant_sm(sm), ego_correction=ego_correction))
+      super().update(SubMaster(plant_sm(sm)))
 
   def factory(CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     return PlantPlanner(CP, init_v=init_v, init_a=init_a, dt=dt, **kwargs)

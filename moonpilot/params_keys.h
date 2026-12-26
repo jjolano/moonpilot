@@ -14,9 +14,6 @@
     // ever add braking, and past the deadband it is bounded by the actuator's
     // own ACCEL_MIN rather than a fork floor.
     {"MoonpilotModelBraking", {PERSISTENT, BOOL, "1"}},
-    // Off by default: it changes the speed the planner plans from, and the
-    // correction is not validated until someone drives it.
-    {"MoonpilotSlam", {PERSISTENT, BOOL, "0"}},
     {"MoonpilotTailscale", {PERSISTENT, BOOL, "0"}},
     // Off by default: it changes the safety model. The permission is granted in
     // the forked safety layer for every brand, arming on the car's own cruise
@@ -48,6 +45,9 @@
     // Off by default, a test toggle: below 0.5 m/s a gentle brake request eases toward zero before the
     // stop; read once when the longitudinal controller is built, so restart.
     {"MoonpilotCrawlRelease", {PERSISTENT, BOOL, "0"}},
+    // Off by default, a test toggle: parked behind a lead, the brake hold eases to -0.5 m/s^2 while the model's own ask is
+    // past 0.05; read once when the longitudinal controller is built, so restart.
+    {"MoonpilotHoldEase", {PERSISTENT, BOOL, "0"}},
     // On by default: on a hand-back from the driver's gas the positive ask starts low and rebuilds; read every
     // frame, so it applies immediately.
     {"MoonpilotHandbackEase", {PERSISTENT, BOOL, "1"}},

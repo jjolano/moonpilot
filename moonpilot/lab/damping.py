@@ -18,7 +18,7 @@ from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL
 from openpilot.tools.lib.logreader import LogReader
 
-from moonpilot.lab import DEFAULT_CACHE, cached, expand, lag_s, moving_mean, runs, segments
+from moonpilot.lab import DEFAULT_CACHE, cached, expand, lag_s, moving_mean, runs
 from moonpilot.lab.lateral import as_driven, extract, fidelity, replay_torque
 from moonpilot.features import STEER_DAMPING
 from moonpilot.latcontrol import MOONPILOT_DAMPING_SPEEDS
@@ -57,7 +57,7 @@ def _series(route: str, root: str):
 def _replays(d: dict[str, np.ndarray], route: str, root: str):
   """The drive's own config and, per damping level, torque plus p/i/d/f and the setpoint; cached per route."""
   cfg = as_driven(route, root)
-  names = [os.path.basename(os.path.dirname(s)) for s in segments(route, root)]
+  names = d["segments"].tolist()
   path = os.path.join(DEFAULT_CACHE, f"{route}.damping-replay.v{REPLAY_VERSION}.npz")
   key = np.array([cfg.hysteresis, cfg.delay_offset, *LEVELS])
   if os.path.exists(path):

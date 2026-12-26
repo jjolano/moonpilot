@@ -262,16 +262,22 @@ CRAWL_RELEASE = Feature(
   car=_openpilot_longitudinal,
 )
 
+HOLD_EASE = Feature(
+  key="MoonpilotHoldEase",
+  title="quicker start behind a lead (test)",
+  description=(
+    "Stopped behind a lead, the brake hold eases as soon as the model expects the lead to go, so the car pulls away about "
+    + "a third of a second sooner. It still brakes until the plan says go, and the full hold comes back if a wheel turns. "
+    + "Untested on the road: watch for creeping on a downhill. Needs moonpilot longitudinal; openpilot-longitudinal cars "
+    + "only. Takes effect after a restart."
+  ),
+  car=_openpilot_longitudinal,
+)
+
 TAILSCALE = Feature(
   key="MoonpilotTailscale",
   title="tailscale",
   description="Join this device to your tailnet for remote access. Downloads tailscale (~35 MB) the first time, then shows a sign-in link here.",
-)
-
-SLAM = Feature(
-  key="MoonpilotSlam",
-  title="rolling-window ego correction",
-  description="Smooths recent ego motion over a 5 s rotating window and corrects the speed the fork planner plans from. Off = the raw wheel speed.",
 )
 
 CATALOG_SIGNATURES = Feature(
@@ -314,7 +320,7 @@ SPEED = Group(
   title="speed & distance",
   description="What the car does with the pedals: whose planner sets the speed, and how it reads the road ahead.",
   features=(LONGITUDINAL, EXPERIMENTAL_MODE, MODEL_BRAKING, CURVE_SPEED, SQUEEZE, PATH_OUTSIDE, COAST_GRADE, BRAKE_BAND, ENGINE_COAST, CRAWL_RELEASE,
-            HANDBACK_EASE, LEAD_LATERAL, SLAM),
+            HOLD_EASE, HANDBACK_EASE, LEAD_LATERAL),
   parked_only=True,
 )
 

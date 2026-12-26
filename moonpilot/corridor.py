@@ -1,4 +1,4 @@
-"""Corridor free-space strip from the model's road edges (Phase 2 of true SLAM).
+"""Corridor free-space strip from the model's road edges.
 
 `modelV2.roadEdges`: two polylines on `ModelConstants.X_IDXS` (0…192 m), calibrated frame,
 y right-positive (`moonpilot/lead.py` negates that on the way to radar's left-positive).

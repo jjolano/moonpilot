@@ -79,7 +79,6 @@ from moonpilot.jerk import (
 from moonpilot.lead import LeadAccelEstimator, nearest_lead_in_path, same_car
 from moonpilot.pitch import MOONPILOT_PITCH_MIN_SPEED, PitchOffsetEstimator
 from moonpilot.radar_latency import RadarLatencyEstimator
-from moonpilot.slam import ego_speed_correction
 from moonpilot.state import moonpilot_state
 
 
@@ -696,10 +695,9 @@ class MoonpilotLongitudinalPlanner:
     start = self.clock.monotonic()
 
     CS = sm['carState']
+    # The raw wheel speed: radard builds `vLead` from this same number, so correcting only this side of the closing speed
+    # would put the correction straight into it.
     v_ego = max(CS.vEgo, 0.0)
-    # Apply the rolling-window ego correction at the source so every term below uses it.
-    # See `slam.ego_speed_correction` for its gates and pass-through behavior.
-    v_ego = max(0.0, v_ego + ego_speed_correction(sm, v_ego, self.clock.monotonic_ns()))
     a_ego = float(np.clip(CS.aEgo, ACCEL_MIN, ACCEL_MAX))
 
     v_cruise = min(CS.vCruise, V_CRUISE_MAX) * CV.KPH_TO_MS
@@ -790,7 +788,6 @@ class MoonpilotLongitudinalPlanner:
       # A deep ask is not held back by the fade: proportionally more of it goes in at once.
       model_weight = max(self.model_fade, float(np.interp(model_accel, [MOONPILOT_MODEL_BRAKE_FULL, threshold], [1.0, 0.0])))
 
-    # Use raw `CS.vEgo`: this measures the car, not the corrected plan input.
     vp = sm['vehicleParameters']
     self.VM.update_params(max(vp.stiffnessFactor, 0.1), max(vp.steerRatio, 0.1))
     measured_curvature = -self.VM.calc_curvature(math.radians(CS.steeringAngleDeg - vp.angleOffsetDeg), CS.vEgo, vp.roll)

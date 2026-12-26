@@ -8,7 +8,9 @@ DEFAULT_ROOT = ".cache/moonpilot-logs"
 
 CURVE_ROUTES = tuple(f"0000{i:04x}" for i in range(0x3F8, 0x411))
 LURCH_EVENT = ("0000046b--fbae8b11b5", 667.85, 671.85)
-CALIBRATION_ROUTE = "00000451"
+# The newest drive whose settings are on this PC: it seeds the flights' learned lag and radar latency, and stands in for the
+# settings of a drive that has lost its own.
+CALIBRATION_ROUTE = "00000515"
 STOP_SHAPE_ROUTE = "00000468--34a8e259a0"
 
 _LONGITUDINAL = ("000003f8", "000003fe", "00000400", "00000401", "00000408", "0000040d", "0000040e", "00000410", "00000414", "0000043e",

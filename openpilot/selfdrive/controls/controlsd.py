@@ -24,7 +24,7 @@ from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from moonpilot.latcontrol import moonpilot_latcontrol  # moonpilot seam, see AGENTS.md
 from moonpilot.lagd import applied_lat_delay  # moonpilot seam, see AGENTS.md
 from moonpilot.curvature import moonpilot_curvature, moonpilot_path_smooth  # moonpilot seam, see AGENTS.md
-from moonpilot.longcontrol import moonpilot_longcontrol  # moonpilot seam, see AGENTS.md
+from moonpilot.longcontrol import moonpilot_hold_cue, moonpilot_longcontrol  # moonpilot seam, see AGENTS.md
 from moonpilot.engage import ActuatorGate  # moonpilot seam, see AGENTS.md
 from moonpilot.models import boot_configuration  # moonpilot seam, see AGENTS.md
 
@@ -133,6 +133,7 @@ class Controls:
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
+    moonpilot_hold_cue(self.LoC, self.sm)  # moonpilot seam, see AGENTS.md
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
 
     # Steering PID loop and lateral MPC

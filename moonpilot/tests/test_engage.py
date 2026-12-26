@@ -16,7 +16,7 @@ from openpilot.selfdrive.selfdrived.events import ET, EVENTS, Events
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.state import SOFT_DISABLE_TIME, StateMachine
 
-from moonpilot.features import CRAWL_RELEASE, LATERAL_ENGAGE, LONGITUDINAL, TORQUE_LATERAL, car_reason
+from moonpilot.features import CRAWL_RELEASE, HOLD_EASE, LATERAL_ENGAGE, LONGITUDINAL, TORQUE_LATERAL, car_reason
 from moonpilot.engage import (
   LATERAL_ENGAGE_FLAGS,
   ActuatorGate,
@@ -751,8 +751,8 @@ class TestCarGate(unittest.TestCase):
           car_reason(TORQUE_LATERAL, custom_car_params(lateral_tuning='torque', steer_control_type=steer_control_type)), "torque-steered cars only"
         )
 
-  def test_longitudinal_and_its_crawl_release_need_openpilot_longitudinal_control(self):
-    for feature in (LONGITUDINAL, CRAWL_RELEASE):
+  def test_longitudinal_and_its_stop_toggles_need_openpilot_longitudinal_control(self):
+    for feature in (LONGITUDINAL, CRAWL_RELEASE, HOLD_EASE):
       with self.subTest(feature=feature.key):
         self.assertIsNone(car_reason(feature, car_params(openpilot_longitudinal=True)))
         self.assertEqual(car_reason(feature, car_params(openpilot_longitudinal=False)), "openpilot-longitudinal cars only")

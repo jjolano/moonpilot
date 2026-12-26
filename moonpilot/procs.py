@@ -23,7 +23,7 @@ def _tailscale_wanted(started: bool, params, CP) -> bool:
 
 # moonpilot processes, merged into upstream's procs by moonpilot_procs in openpilot/system/manager/process_config.py.
 MOONPILOT_PROCS: list[DaemonProcess | NativeProcess | PythonProcess] = [
-  # One publisher carries both lead trajectories and the rolling-window ego correction.
+  # One publisher carries both the lead trajectories and the ego pose.
   PythonProcess("leadd", "moonpilot.leadd", _only_onroad),
   # Installs the external Python packages a feature declares, once the device has a network.
   PythonProcess("depsd", "moonpilot.depsd", _deps_missing),

@@ -51,23 +51,22 @@ struct MoonpilotState @0x81c2f05a394cf4af {  # moonpilot seam: upstream's reserv
     radar @2;
   }
 
-  # moonpilot seam, see AGENTS.md. The rolling-window ego-motion correction, additive on the raw
-  # inputs: a consumer that ignores it whole (`valid` false) reduces to stock behavior. moonpilot's
-  # moonpilotState publisher fills it from moonpilot/slam.py.
-  egoCorrection @1 :EgoCorrection;
+  # moonpilot seam, see AGENTS.md. The removed ego-speed correction: no longer published, kept so its
+  # ordinal is never reused and drives recorded with it still read.
+  egoCorrectionDEPRECATED @1 :EgoCorrection;
 
   struct EgoCorrection {
     valid @0 :Bool;
     monoTime @1 :UInt64;  # ns; the odometry pose time at the correction window end
-    age @2 :Float32;      # s; the window end to now; consumer also accounts for the sensor pose delay
-    dPos @3 :Float32;     # unused: no longer populated, kept for the ordinal
+    age @2 :Float32;      # s; the window end to now
+    dPos @3 :Float32;
     dVel @4 :Float32;     # m/s, ego speed correction, + forward
-    dYaw @5 :Float32;     # unused: no longer populated, kept for the ordinal
-    corrStd @6 :Float32;  # m, 1-sigma of the window's accumulated along-track position; a consumer scales its trust by 1 / (1 + corrStd)
+    dYaw @5 :Float32;
+    corrStd @6 :Float32;  # m, 1-sigma of the window's accumulated along-track position
   }
 
   # moonpilot seam, see AGENTS.md. GPS-gated dead-reckon pose (moonpilot/pose.py), filled by the same
-  # moonpilotState publisher when MoonpilotSlam is on. valid is false until the first accepted fix;
+  # moonpilotState publisher. valid is false until the first accepted fix;
   # x/y are meters east/north of that fix, yaw is rad CCW from east.
   egoPose @2 :EgoPose;
 

@@ -23,9 +23,18 @@ Four things that are not obvious:
   A fix farther than `MOONPILOT_POSE_GATE_RADIUS` from the dead-reckon is an outlier (a
   multipath jump or a clock step), not a correction: pulling toward it would be the bug —
   unless it keeps happening, which is the streak rebase above.
+- **The wheel speed is read at the odometry's pose time.** `cameraOdometry` describes the pose at
+  `timestampEof - CAM_ODO_POSE_DELAY`; `PriorChannel` interpolates the wheel speed there and never
+  extrapolates. Keep the odometry in its calibrated frame, which is aligned with the car in pitch
+  and yaw, as the wheel speed, GPS course and model road edges are.
 """
 
 import math
+from collections import deque
+from typing import NamedTuple
+
+import numpy as np
+from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY, MIN_STD_SANITY_CHECK, TRANS_SANITY_CHECK
 
 R_EARTH = 6378137.0  # m; WGS84 equatorial radius
 
@@ -41,6 +50,49 @@ MOONPILOT_POSE_YAW_ALPHA = 0.25  # per-fix blend of yaw toward course-over-groun
 # Consecutive radius rejects before position is rebased hard. Multipath does not sit >50 m off
 # for five seconds while the dead-reckon is healthy; a lost heading does.
 MOONPILOT_POSE_REBASE_STREAK = 5
+MOONPILOT_POSE_PRIOR_WINDOW_S = 1.0  # s of wheel-speed samples kept
+
+
+class OdometrySample(NamedTuple):
+  mono_time: float  # s, monotonic; the odometry's pose time
+  v_ego: float | None  # m/s, the wheel speed at that time; None when no samples span it
+  trans: np.ndarray
+  rot: np.ndarray
+
+
+class PriorChannel:
+  """The wheel speed, sampled in time and read by interpolation; `at` returns None rather than extrapolating."""
+
+  def __init__(self):
+    self.window: deque[tuple[float, float]] = deque()
+
+  def push(self, mono_time: float, value: float) -> None:
+    if not (math.isfinite(mono_time) and math.isfinite(value)):
+      return
+    self.window.append((mono_time, value))
+    while self.window[0][0] < mono_time - MOONPILOT_POSE_PRIOR_WINDOW_S:
+      self.window.popleft()
+
+  def at(self, mono_time: float) -> float | None:
+    if not math.isfinite(mono_time) or len(self.window) < 2:
+      return None
+    times = [sample[0] for sample in self.window]
+    if not (times[0] <= mono_time <= times[-1]):
+      return None
+    return float(np.interp(mono_time, times, [sample[1] for sample in self.window]))
+
+
+def odometry_sample(odometry, prior: PriorChannel, valid=True) -> OdometrySample | None:
+  """Validate one camera-odometry message and align it to its pose-time wheel speed."""
+  if not valid or min(len(odometry.trans), len(odometry.transStd), len(odometry.rot)) < 3:
+    return None
+  mono_time = odometry.timestampEof * 1e-9 - CAM_ODO_POSE_DELAY
+  trans_std = np.asarray(odometry.transStd, dtype=float)[:3]
+  # locationd's checks on the raw calibrated-frame std: at the floor is a failed estimate, past the upper bound no evidence.
+  if not (np.all(np.isfinite(trans_std)) and trans_std.min() > MIN_STD_SANITY_CHECK
+          and np.linalg.norm(trans_std) <= 10 * TRANS_SANITY_CHECK):
+    return None
+  return OdometrySample(mono_time, prior.at(mono_time), np.asarray(odometry.trans, dtype=float)[:3], np.asarray(odometry.rot, dtype=float)[:3])
 
 
 def latlon_to_enu(lat: float, lon: float, lat0: float, lon0: float) -> tuple[float, float]:

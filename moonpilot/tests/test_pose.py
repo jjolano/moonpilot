@@ -5,18 +5,28 @@ import unittest
 
 import numpy as np
 
+from openpilot.cereal import messaging
+from openpilot.selfdrive.locationd.locationd import CAM_ODO_POSE_DELAY, MIN_STD_SANITY_CHECK
+
 from moonpilot.pose import (
   MOONPILOT_POSE_GATE_RADIUS,
   MOONPILOT_POSE_GPS_ALPHA,
   MOONPILOT_POSE_MAX_HACC,
+  MOONPILOT_POSE_PRIOR_WINDOW_S,
   MOONPILOT_POSE_REBASE_STREAK,
+  OdometrySample,
   PoseTracker,
+  PriorChannel,
   fill_ego_pose,
   latlon_to_enu,
+  odometry_sample,
   push_odometry_sample,
   read_ego_pose,
 )
-from moonpilot.slam import OdometrySample
+
+# An arbitrary monotonic time in the same order of magnitude as the runtime's, so the pose-time
+# subtraction and the nanosecond round trip are exercised at the size they happen at.
+ODOMETRY_MONO = 5_980_000.0
 
 class TestPoseTracker(unittest.TestCase):
   def test_fill_ego_pose_is_invalid_until_the_first_fix_rebases(self):
@@ -180,11 +190,88 @@ class TestPoseTracker(unittest.TestCase):
     def step(rot_z, trans_y):
       t = PoseTracker()
       for time_s in (0.0, 0.1):
-        push_odometry_sample(t, OdometrySample(time_s, 0.0, np.array([0.0, trans_y, 0.0]), np.ones(3), np.array([0.0, 0.0, rot_z])))
+        push_odometry_sample(t, OdometrySample(time_s, 0.0, np.array([0.0, trans_y, 0.0]), np.array([0.0, 0.0, rot_z])))
       return t
 
     self.assertAlmostEqual(step(0.2, 0.0).yaw, -0.02, delta=1e-12)
     self.assertAlmostEqual(step(0.0, 1.0).y, -0.1, delta=1e-12)
+
+
+class TestPriorChannel(unittest.TestCase):
+  def test_reads_the_pose_time_not_the_latest_sample(self):
+    channel = PriorChannel()
+    for i in range(20):  # 0.2 s at 100 Hz
+      channel.push(i * 0.01, 20.0 + i)
+    at_pose_time = channel.at(0.15)
+    assert at_pose_time is not None  # the samples span it, which is the claim under test
+    self.assertAlmostEqual(at_pose_time, 35.0, delta=1e-9)
+
+  def test_a_time_it_cannot_span_is_not_extrapolated(self):
+    channel = PriorChannel()
+    for i in range(10):
+      channel.push(i * 0.01, 20.0)
+    self.assertIsNone(channel.at(5.0))  # after the samples
+    self.assertIsNone(channel.at(-1.0))  # before them
+    self.assertIsNone(channel.at(float("nan")))
+    self.assertIsNone(PriorChannel().at(0.0))  # nothing pushed at all
+
+  def test_a_non_finite_sample_never_enters_the_channel(self):
+    channel = PriorChannel()
+    for i in range(10):
+      channel.push(i * 0.01, float("nan") if i == 5 else 20.0)
+    at_pose_time = channel.at(0.05)
+    assert at_pose_time is not None
+    self.assertAlmostEqual(at_pose_time, 20.0, delta=1e-9)
+
+  def test_the_channel_forgets_what_left_it(self):
+    channel = PriorChannel()
+    for i in range(300):
+      channel.push(i * 0.01, 20.0)
+    self.assertGreaterEqual(channel.window[0][0], 2.99 - MOONPILOT_POSE_PRIOR_WINDOW_S)
+
+
+class TestIngest(unittest.TestCase):
+  """The calibrated-frame odometry and the wheel speed read at its pose time."""
+
+  @staticmethod
+  def _odometry(trans_std=(0.02, 0.02, 0.02), rot_z=0.0, mono=ODOMETRY_MONO):
+    odometry = messaging.new_message("cameraOdometry").cameraOdometry
+    odometry.trans, odometry.transStd, odometry.rot = [20.0, 0.0, 0.0], list(trans_std), [0.0, 0.0, rot_z]
+    odometry.timestampEof = int(mono * 1e9)
+    return odometry
+
+  @staticmethod
+  def _prior(v_ego=20.0, ramp=0.0):
+    prior = PriorChannel()
+    for i in range(40):
+      t = ODOMETRY_MONO - 0.2 + i * 0.01
+      prior.push(t, v_ego + ramp * (t - ODOMETRY_MONO))
+    return prior
+
+  def test_the_sample_is_stamped_from_the_exposure_not_the_publish_time(self):
+    """The prior is a ramp, so the stamp decides the speed: the publish time trails the exposure by a median 30.5 ms, and
+    reading there would be 0.3 m/s off."""
+    sample = odometry_sample(self._odometry(), self._prior(ramp=10.0))
+    assert sample is not None and sample.v_ego is not None
+    self.assertAlmostEqual(sample.mono_time, ODOMETRY_MONO - CAM_ODO_POSE_DELAY, delta=1e-9)
+    self.assertAlmostEqual(sample.v_ego, 20.0 - 10.0 * CAM_ODO_POSE_DELAY, delta=1e-6)
+
+  def test_a_frame_the_model_does_not_trust_is_skipped(self):
+    self.assertIsNotNone(odometry_sample(self._odometry(), self._prior()))  # the control
+    self.assertIsNone(odometry_sample(self._odometry(), self._prior(), valid=False))
+    for trans_std in ([1e-6, 0.02, 0.02], [MIN_STD_SANITY_CHECK, 0.02, 0.02], [0.02, 0.0, 0.02],
+                      [float("nan"), 0.02, 0.02], [1e5, 1e5, 1e5]):
+      with self.subTest(trans_std=trans_std):
+        self.assertIsNone(odometry_sample(self._odometry(trans_std), self._prior()))
+
+  def test_the_pose_steps_at_the_wheel_speed_and_falls_back_to_the_odometrys(self):
+    for prior, v_forward in ((self._prior(v_ego=19.5), 19.5), (PriorChannel(), 20.0)):
+      with self.subTest(v_forward=v_forward):
+        tracker, dt = PoseTracker(), 0.05
+        for k in range(2):
+          push_odometry_sample(tracker, odometry_sample(self._odometry(rot_z=0.1, mono=ODOMETRY_MONO + k * dt), prior))
+        self.assertAlmostEqual(tracker.x, v_forward * math.cos(0.5 * 0.1 * dt) * dt, delta=1e-6)
+        self.assertAlmostEqual(tracker.yaw, -0.1 * dt, delta=1e-6)  # +rot z is a right turn; the tracker is CCW
 
 
 

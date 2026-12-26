@@ -1,8 +1,8 @@
 """The lead-following policy: the cruise slot's runway cap, the lead law's closed-loop outcomes, and the time gap it is given.
 
 Split out of `test_longitudinal.py`, which is at the 120 KB lint gate and where these two subjects
-were one file too many. The helpers are that file's, by the same convention `test_slam.py` and
-`test_longitudinal_features.py` already use.
+were one file too many. The helpers are that file's, by the same convention `test_longitudinal_features.py`
+already uses.
 """
 
 import itertools
